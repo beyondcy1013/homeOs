@@ -25,7 +25,8 @@ description: HomeOS 家庭决策、财务、投资、争议AI裁判与资源管�
 
 - **同家庭多账号**：首位管理员通过 `POST /api/auth/setup` 创建家庭与邀请码；伴侣或成员凭邀请码通过 `POST /api/auth/join` 注册独立账号加入同一家庭，共享账本但各自独立署名、不可互改争议陈述。
 - **争议管理与 AI 五步边界裁判**：`/api/disputes/*` 支持双方举证道理（`fact`/`bottom_line`/`evidence`/`cost_impact`/`principle`/`emotion_need`）、AI 五步边界裁决（`POST /api/disputes/:id/adjudicate`，强制非 50/50 反和稀泥）与事后进展反思记录（`/api/disputes/:id/reflections`）。
-- **家庭项目与不可篡改历史账本**：`/api/projects/*` 支持创建项目、追加进展、仅本人修改己方提交内容（递增 `revision_no`）；所有核心数据写入与变更自动记入 `immutable_history`（SQLite `trg_immutable_history_no_update` / `trg_immutable_history_no_delete` 触发器锁死 + `SHA-256` 前后链校验，接口 `/api/history` 与 `/api/history/verify` 只读）。
+- **家庭项目、权责复核与不可篡改历史账本**：`/api/projects/*` 区分负责人与复核人（`owner_user_id` / `reviewer_user_id`），支持追加进展与本人修订（`revision_no`）；`/api/projects/:id/reviews*` 严格校验复核人身份、满意度、客观依据与立场（`approve`/`oppose`/`reserve` + 保留维度 `result_progress`/`plan_approach`/`both`）；所有关键变更记入 `immutable_history`（SQLite 防篡改触发器 + SHA-256 链校验，`/api/history` 只读）。
+- **多大模型配置与切换**：`/api/llm/profiles*` 支持添加/切换/测试多套大模型（`openai_compatible`/`anthropic`/`gemini`），返回脱敏密钥提示且历史日志自动剥离 `api_key`，争议裁决时可通过 `llm_profile_id` 实时指定或切换不同模型。
 
 ## 3. 环境变量
 

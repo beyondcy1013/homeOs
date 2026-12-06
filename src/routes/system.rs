@@ -66,6 +66,10 @@ pub struct BackupBundle {
     #[serde(default)]
     pub project_updates: Vec<BackupProjectUpdate>,
     #[serde(default)]
+    pub project_reviews: Vec<BackupProjectReview>,
+    #[serde(default)]
+    pub llm_profiles: Vec<BackupLlmProfile>,
+    #[serde(default)]
     pub immutable_history: Vec<BackupHistoryItem>,
 }
 
@@ -252,6 +256,8 @@ pub struct BackupProject {
     pub status: String,
     pub progress_pct: i64,
     pub owner_name: String,
+    #[serde(default)]
+    pub reviewer_name: String,
     pub target_date: String,
     pub description: String,
     pub created_at: String,
@@ -269,6 +275,36 @@ pub struct BackupProjectUpdate {
     pub title: String,
     pub content: String,
     pub revision_no: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct BackupProjectReview {
+    pub id: i64,
+    pub project_id: i64,
+    pub reviewer_name: String,
+    pub reviewer_side: String,
+    pub progress_pct_at_review: i64,
+    pub satisfaction: String,
+    pub stance: String,
+    pub reservation_target: String,
+    pub evidence_basis: String,
+    pub comment: String,
+    pub revision_no: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct BackupLlmProfile {
+    pub id: i64,
+    pub name: String,
+    pub provider: String,
+    pub base_url: String,
+    pub model_name: String,
+    pub temperature: f64,
+    pub is_default: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1065,7 +1101,7 @@ pub async fn export_bundle(
 
     let projects = {
         let mut s = db.prepare(
-            "SELECT id, title, category, status, progress_pct, owner_name, target_date, description, created_at, updated_at
+            "SELECT id, title, category, status, progress_pct, owner_name, reviewer_name, target_date, description, created_at, updated_at
              FROM family_projects WHERE family_id = ?1 ORDER BY id",
         )?;
         let rows = s.query_map(params![auth.family_id], |r| {
@@ -1076,10 +1112,11 @@ pub async fn export_bundle(
                 status: r.get(3)?,
                 progress_pct: r.get(4)?,
                 owner_name: r.get(5)?,
-                target_date: r.get(6)?,
-                description: r.get(7)?,
-                created_at: r.get(8)?,
-                updated_at: r.get(9)?,
+                reviewer_name: r.get(6)?,
+                target_date: r.get(7)?,
+                description: r.get(8)?,
+                created_at: r.get(9)?,
+                updated_at: r.get(10)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1104,6 +1141,56 @@ pub async fn export_bundle(
                 revision_no: r.get(8)?,
                 created_at: r.get(9)?,
                 updated_at: r.get(10)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    let project_reviews = {
+        let mut s = db.prepare(
+            "SELECT r.id, r.project_id, r.reviewer_name, r.reviewer_side, r.progress_pct_at_review,
+                    r.satisfaction, r.stance, r.reservation_target, r.evidence_basis, r.comment, r.revision_no, r.created_at, r.updated_at
+             FROM project_reviews r JOIN family_projects p ON p.id = r.project_id WHERE p.family_id = ?1 ORDER BY r.id",
+        )?;
+        let rows = s.query_map(params![auth.family_id], |r| {
+            Ok(BackupProjectReview {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                reviewer_name: r.get(2)?,
+                reviewer_side: r.get(3)?,
+                progress_pct_at_review: r.get(4)?,
+                satisfaction: r.get(5)?,
+                stance: r.get(6)?,
+                reservation_target: r.get(7)?,
+                evidence_basis: r.get(8)?,
+                comment: r.get(9)?,
+                revision_no: r.get(10)?,
+                created_at: r.get(11)?,
+                updated_at: r.get(12)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    let llm_profiles = {
+        let mut s = db.prepare(
+            "SELECT id, name, provider, base_url, model_name, temperature, is_default, created_at, updated_at
+             FROM llm_profiles WHERE family_id = ?1 ORDER BY id",
+        )?;
+        let rows = s.query_map(params![auth.family_id], |r| {
+            let def_i: i64 = r.get(6)?;
+            Ok(BackupLlmProfile {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                provider: r.get(2)?,
+                base_url: r.get(3)?,
+                model_name: r.get(4)?,
+                temperature: r.get(5)?,
+                is_default: def_i != 0,
+                created_at: r.get(7)?,
+                updated_at: r.get(8)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1155,6 +1242,8 @@ pub async fn export_bundle(
         dispute_reflections,
         projects,
         project_updates,
+        project_reviews,
+        llm_profiles,
         immutable_history,
     }))
 }
@@ -1174,6 +1263,7 @@ pub async fn import_bundle(
         .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
     let tx = db.transaction()?;
 
+    tx.execute("DELETE FROM project_reviews WHERE project_id IN (SELECT id FROM family_projects WHERE family_id = ?1)", params![auth.family_id])?;
     tx.execute("DELETE FROM project_updates WHERE project_id IN (SELECT id FROM family_projects WHERE family_id = ?1)", params![auth.family_id])?;
     tx.execute("DELETE FROM family_projects WHERE family_id = ?1", params![auth.family_id])?;
     tx.execute("DELETE FROM dispute_reflections WHERE dispute_id IN (SELECT id FROM disputes WHERE family_id = ?1)", params![auth.family_id])?;
@@ -1432,8 +1522,8 @@ pub async fn import_bundle(
 
     for p in &bundle.projects {
         tx.execute(
-            "INSERT INTO family_projects (id, family_id, title, category, status, progress_pct, owner_name, target_date, description, created_by_user_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO family_projects (id, family_id, title, category, status, progress_pct, owner_name, reviewer_name, target_date, description, created_by_user_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 p.id,
                 auth.family_id,
@@ -1442,6 +1532,7 @@ pub async fn import_bundle(
                 p.status,
                 p.progress_pct,
                 p.owner_name,
+                p.reviewer_name,
                 p.target_date,
                 p.description,
                 auth.user_id,
@@ -1468,6 +1559,29 @@ pub async fn import_bundle(
                 u.revision_no,
                 u.created_at,
                 u.updated_at
+            ],
+        )?;
+    }
+
+    for r in &bundle.project_reviews {
+        tx.execute(
+            "INSERT INTO project_reviews (id, project_id, reviewer_user_id, reviewer_name, reviewer_side, progress_pct_at_review, satisfaction, stance, reservation_target, evidence_basis, comment, revision_no, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                r.id,
+                r.project_id,
+                auth.user_id,
+                r.reviewer_name,
+                r.reviewer_side,
+                r.progress_pct_at_review,
+                r.satisfaction,
+                r.stance,
+                r.reservation_target,
+                r.evidence_basis,
+                r.comment,
+                r.revision_no,
+                r.created_at,
+                r.updated_at
             ],
         )?;
     }
@@ -1629,12 +1743,12 @@ pub async fn load_demo_data(
         params![dispute_id, auth.user_id, today, now],
     )?;
 
-    // Sample Family Projects + Progress Updates + Immutable History
+    // Sample Family Projects + Progress Updates + Reviewer Stance + Immutable History
     tx.execute(
-        "INSERT INTO family_projects (family_id, title, category, status, progress_pct, owner_name, target_date, description, created_by_user_id, created_at, updated_at)
-         VALUES (?1, '家庭应急储备与保险体检升级', '财务与保障', 'in_progress', 65, '先生 & 太太', '2027-02-15',
-                 '补齐6个月家庭刚性支出备用金，并重新核查医疗险与定期寿险保额。', ?2, ?3, ?3)",
-        params![auth.family_id, auth.user_id, now],
+        "INSERT INTO family_projects (family_id, title, category, status, progress_pct, owner_user_id, owner_name, reviewer_name, target_date, description, created_by_user_id, created_at, updated_at)
+         VALUES (?1, '家庭应急储备与保险体检升级', '财务与保障', 'in_progress', 65, ?2, ?3, '家庭财务复核人', '2027-02-15',
+                 '补齐6个月家庭刚性支出备用金，并重新核查医疗险与定期寿险保额。', ?2, ?4, ?4)",
+        params![auth.family_id, auth.user_id, auth.display_name, now],
     )?;
     let proj1_id = tx.last_insert_rowid();
     tx.execute(
@@ -1647,16 +1761,25 @@ pub async fn load_demo_data(
          VALUES (?1, ?2, ?3, ?4, 'progress', 65, '货币备用金已划转到位 9.2 万元', '距离 12 万元目标还差 2.8 万元，计划下月奖金发放到位后补齐。', 1, ?5, ?5)",
         params![proj1_id, auth.user_id, auth.display_name, auth.party_side, now],
     )?;
+    tx.execute(
+        "INSERT INTO project_reviews (project_id, reviewer_user_id, reviewer_name, reviewer_side, progress_pct_at_review, satisfaction, stance, reservation_target, evidence_basis, comment, revision_no, created_at, updated_at)
+         VALUES (?1, ?2, '家庭财务复核人', ?3, 65, 'partially_satisfied', 'reserve', 'plan_approach',
+                 '货币基金余额截图显示已完成 9.2/12 万元(76.7%)，但备用金全部放在单一T+0货基且未拆分寿险保单方案',
+                 '进度执行扎实认可，但对后续3万元配置全部放货基的计划/思路持保留意见，建议对比国债逆回购与纯债组合。', 1, ?4, ?4)",
+        params![proj1_id, auth.user_id, auth.party_side, now],
+    )?;
+    let rev1_id = tx.last_insert_rowid();
 
     tx.execute(
-        "INSERT INTO family_projects (family_id, title, category, status, progress_pct, owner_name, target_date, description, created_by_user_id, created_at, updated_at)
-         VALUES (?1, '书房与儿童房收纳改造', '居家建设', 'planning', 20, '家庭共有', '2027-01-20',
-                 '整理旧书籍与换季衣物，增加垂直书架和儿童学习区照明。', ?2, ?3, ?3)",
-        params![auth.family_id, auth.user_id, now],
+        "INSERT INTO family_projects (family_id, title, category, status, progress_pct, owner_user_id, owner_name, reviewer_name, target_date, description, created_by_user_id, created_at, updated_at)
+         VALUES (?1, '书房与儿童房收纳改造', '居家建设', 'planning', 20, ?2, ?3, '居家验收复核人', '2027-01-20',
+                 '整理旧书籍与换季衣物，增加垂直书架和儿童学习区照明。', ?2, ?4, ?4)",
+        params![auth.family_id, auth.user_id, auth.display_name, now],
     )?;
     let proj2_id = tx.last_insert_rowid();
 
     record_history(&tx, &auth, "project", proj1_id, "project", proj1_id, "create", "加载示例项目「家庭应急储备与保险体检升级」(进度 65%)", None, Some(&serde_json::json!({ "id": proj1_id, "progress_pct": 65 })))?;
+    record_history(&tx, &auth, "project_review", rev1_id, "project", proj1_id, "review", "加载示例复核：对「家庭应急储备与保险体检升级」的计划/思路持保留意见", None, Some(&serde_json::json!({ "stance": "reserve", "reservation_target": "plan_approach" })))?;
     record_history(&tx, &auth, "project", proj2_id, "project", proj2_id, "create", "加载示例项目「书房与儿童房收纳改造」(进度 20%)", None, Some(&serde_json::json!({ "id": proj2_id, "progress_pct": 20 })))?;
     record_history(&tx, &auth, "dispute", dispute_id, "dispute", dispute_id, "create", "加载示例争议「大额非计划消费是否必须提前双方确认」", None, Some(&serde_json::json!({ "id": dispute_id })))?;
 

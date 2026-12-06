@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light dark" />
   <title>HomeOS — 家庭财务、投资、争议裁决与决策中心</title>
   <link rel="icon" href="/icon.ico" />
-  <link rel="stylesheet" href="/styles.css?v=1.26.12" />
+  <link rel="stylesheet" href="/styles.css?v=1.26.12-r2" />
 </head>
 <body>
   <!-- Auth Gate -->
@@ -420,6 +420,8 @@
             <option value="">全部模块</option>
             <option value="project">家庭项目</option>
             <option value="project_update">项目进展</option>
+            <option value="project_review">项目复核</option>
+            <option value="llm_profile">大模型配置</option>
             <option value="dispute">家庭争议</option>
             <option value="dispute_argument">争议道理</option>
             <option value="dispute_ruling">AI裁判</option>
@@ -451,25 +453,17 @@
           </div>
 
           <div class="card">
-            <div class="card-header"><h3>AI 争议裁判大模型配置</h3><span id="ai-key-status-badge" class="badge">未配置Key</span></div>
-            <form id="ai-settings-form" class="form-stack">
-              <div class="field-row">
-                <label for="set-ai-url">API Base URL</label>
-                <input id="set-ai-url" type="url" placeholder="如：https://api.openai.com/v1" />
-              </div>
-              <div class="field-row">
-                <label for="set-ai-key">API Key</label>
-                <input id="set-ai-key" type="password" placeholder="留空则保留已存密钥；未配时自动走内置五步规则引擎" />
-              </div>
-              <div class="field-row">
-                <label for="set-ai-model">模型名称</label>
-                <input id="set-ai-model" type="text" placeholder="gpt-4o-mini / deepseek-chat" />
+            <div class="card-header">
+              <div>
+                <h3 style="margin:0;">多大模型配置与实时切换 (LLM)</h3>
+                <div class="muted" style="font-size:12px;">支持 OpenAI 兼容 / Anthropic Claude / Gemini，多模型随时切换对比</div>
               </div>
               <div class="btn-group">
-                <button type="submit" class="btn btn-primary">保存 AI 配置</button>
-                <button id="test-ai-btn" type="button" class="btn btn-secondary">测试 AI 连通性</button>
+                <span id="active-llm-badge" class="badge">未启用外接LLM</span>
+                <button id="new-llm-profile-btn" class="btn btn-primary btn-sm" type="button">+ 添加大模型</button>
               </div>
-            </form>
+            </div>
+            <div id="llm-profiles-box" class="stack-sm"></div>
           </div>
         </div>
 
@@ -573,6 +567,6 @@
     </form>
   </dialog>
 
-  <script src="/app.js?v=1.26.12"></script>
+  <script src="/app.js?v=1.26.12-r2"></script>
 </body>
 </html>

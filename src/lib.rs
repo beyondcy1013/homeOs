@@ -176,6 +176,30 @@ pub fn build_app(state: AppState) -> Router {
             "/api/projects/:id/updates/:upd_id",
             put(routes::projects_history::edit_project_update),
         )
+        .route(
+            "/api/projects/:id/reviews",
+            post(routes::projects_history::submit_project_review),
+        )
+        .route(
+            "/api/projects/:id/reviews/:review_id",
+            put(routes::projects_history::edit_project_review),
+        )
+        .route(
+            "/api/llm/profiles",
+            get(routes::llm::list_profiles).post(routes::llm::create_profile),
+        )
+        .route(
+            "/api/llm/profiles/:id",
+            put(routes::llm::update_profile).delete(routes::llm::delete_profile),
+        )
+        .route(
+            "/api/llm/profiles/:id/activate",
+            post(routes::llm::activate_profile),
+        )
+        .route(
+            "/api/llm/profiles/:id/test",
+            post(routes::llm::test_profile),
+        )
         .route("/api/history", get(routes::projects_history::list_history))
         .route(
             "/api/history/verify",

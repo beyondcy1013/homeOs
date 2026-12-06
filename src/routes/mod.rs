@@ -2,6 +2,7 @@ pub mod decisions_resources;
 pub mod disputes;
 pub mod finance;
 pub mod invest;
+pub mod llm;
 pub mod projects_history;
 pub mod system;
 

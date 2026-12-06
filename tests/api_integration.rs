@@ -628,13 +628,22 @@ async fn test_projects_progress_edit_and_immutable_history_chain() {
     assert_eq!(s, StatusCode::OK);
     let token_b = join_b["token"].as_str().unwrap().to_string();
 
-    // Unauthenticated history / projects endpoints reject with 401
+    // Query member IDs to assign distinct owner vs reviewer
+    let (s, fam) = send_json(&app, "GET", "/api/family/members", Some(&token_a), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let members = fam["members"].as_array().unwrap();
+    let husband_id = members.iter().find(|m| m["username"] == "husband").unwrap()["id"].as_i64().unwrap();
+    let wife_id = members.iter().find(|m| m["username"] == "wife").unwrap()["id"].as_i64().unwrap();
+
+    // Unauthenticated history / projects / llm endpoints reject with 401
     let (s, _) = send_json(&app, "GET", "/api/projects", None, None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (s, _) = send_json(&app, "GET", "/api/history", None, None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = send_json(&app, "GET", "/api/llm/profiles", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-    // Side A creates a project
+    // Side A creates a project assigning husband as owner and wife as reviewer
     let (s, p_res) = send_json(
         &app,
         "POST",
@@ -645,7 +654,10 @@ async fn test_projects_progress_edit_and_immutable_history_chain() {
             "category": "居家建设",
             "status": "in_progress",
             "progress_pct": 15,
+            "owner_user_id": husband_id,
             "owner_name": "先生",
+            "reviewer_user_id": wife_id,
+            "reviewer_name": "太太",
             "target_date": "2027-02-01",
             "description": "选材比价与施工验收"
         })),
@@ -704,7 +716,89 @@ async fn test_projects_progress_edit_and_immutable_history_chain() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(edit_res["revision_no"], 2);
 
-    // Project detail preserves updates AND immutable history before/after snapshots
+    // Owner (husband) trying to review own project assigned to reviewer (wife) -> 403 Forbidden
+    let (s, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/projects/{proj_id}/reviews"),
+        Some(&token_a),
+        Some(json!({
+            "satisfaction": "satisfied",
+            "stance": "approve",
+            "evidence_basis": "自己批准自己",
+            "comment": "应被拒绝"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Assigned reviewer submitting stance="reserve" without reservation_target -> 400 Bad Request
+    let (s, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/projects/{proj_id}/reviews"),
+        Some(&token_b),
+        Some(json!({
+            "satisfaction": "partially_satisfied",
+            "stance": "reserve",
+            "evidence_basis": "未说明保留维度"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Assigned reviewer submits structured reservation against plan_approach with evidence basis
+    let (s, rev_res) = send_json(
+        &app,
+        "POST",
+        &format!("/api/projects/{proj_id}/reviews"),
+        Some(&token_b),
+        Some(json!({
+            "satisfaction": "partially_satisfied",
+            "stance": "reserve",
+            "reservation_target": "plan_approach",
+            "evidence_basis": "报价已压至1.12万且进度65%达标，但15天工期跨雨季且合同未约定防雨保护方案",
+            "comment": "对目前价格与进度满意，仅对施工防雨思路与工期安排持保留意见"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let rev_id = rev_res["id"].as_i64().unwrap();
+
+    // Owner cannot edit reviewer's review -> 403
+    let (s, _) = send_json(
+        &app,
+        "PUT",
+        &format!("/api/projects/{proj_id}/reviews/{rev_id}"),
+        Some(&token_a),
+        Some(json!({
+            "satisfaction": "satisfied",
+            "stance": "approve",
+            "evidence_basis": "篡改他人复核",
+            "comment": ""
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Reviewer edits own review (revision_no -> 2) after plan adjustment
+    let (s, rev_edit) = send_json(
+        &app,
+        "PUT",
+        &format!("/api/projects/{proj_id}/reviews/{rev_id}"),
+        Some(&token_b),
+        Some(json!({
+            "satisfaction": "satisfied",
+            "stance": "approve",
+            "evidence_basis": "施工方已签署雨天搭建防雨棚补充协议，风险消除",
+            "comment": "同意按修正方案推进"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(rev_edit["revision_no"], 2);
+
+    // Project detail preserves owner, reviewer, reviews, updates AND immutable history snapshots
     let (s, detail) = send_json(
         &app,
         "GET",
@@ -715,17 +809,21 @@ async fn test_projects_progress_edit_and_immutable_history_chain() {
     .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(detail["project"]["progress_pct"], 65);
+    assert_eq!(detail["project"]["owner_name"], "先生");
+    assert_eq!(detail["project"]["reviewer_name"], "太太");
     assert_eq!(detail["updates"][0]["revision_no"], 2);
+    assert_eq!(detail["reviews"][0]["revision_no"], 2);
+    assert_eq!(detail["reviews"][0]["stance"], "approve");
     let hist = detail["history"].as_array().unwrap();
-    assert_eq!(hist.len(), 3); // create project + append_progress + update progress
-    assert!(hist[0]["before_json"].as_str().unwrap().contains("1.2万元"));
-    assert!(hist[0]["after_json"].as_str().unwrap().contains("1.12万元"));
+    assert_eq!(hist.len(), 5); // create project + append_progress + update progress + review + edit_review
+    assert!(hist[0]["before_json"].as_str().unwrap().contains("plan_approach"));
+    assert!(hist[0]["after_json"].as_str().unwrap().contains("approve"));
 
     // Verify SHA-256 history chain integrity
     let (s, verify) = send_json(&app, "GET", "/api/history/verify", Some(&token_a), None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(verify["valid"], true);
-    assert_eq!(verify["total_entries"], 3);
+    assert_eq!(verify["total_entries"], 5);
 
     // Confirm history endpoint rejects mutation methods (405 Method Not Allowed)
     let (s, _) = send_json(&app, "DELETE", "/api/history", Some(&token_a), None).await;
@@ -737,4 +835,110 @@ async fn test_projects_progress_edit_and_immutable_history_chain() {
     assert!(upd_err.is_err());
     let del_err = raw_conn.execute("DELETE FROM immutable_history WHERE id = 1", []);
     assert!(del_err.is_err());
+}
+
+#[tokio::test]
+async fn test_multi_llm_profile_management_and_switching() {
+    let (_dir, app) = test_app();
+    let (s, setup) = send_json(
+        &app,
+        "POST",
+        "/api/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "display_name": "家长", "password": "Password123" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let token = setup["token"].as_str().unwrap().to_string();
+
+    // Create first LLM profile (DeepSeek) -> auto default
+    let (s, p1) = send_json(
+        &app,
+        "POST",
+        "/api/llm/profiles",
+        Some(&token),
+        Some(json!({
+            "name": "DeepSeek Chat",
+            "provider": "openai_compatible",
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "sk-deepseek-secret1234",
+            "model_name": "deepseek-chat",
+            "temperature": 0.2
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let id1 = p1["id"].as_i64().unwrap();
+    assert_eq!(p1["is_default"], true);
+
+    // Create second LLM profile (Anthropic Claude) -> non-default
+    let (s, p2) = send_json(
+        &app,
+        "POST",
+        "/api/llm/profiles",
+        Some(&token),
+        Some(json!({
+            "name": "Claude Sonnet",
+            "provider": "anthropic",
+            "base_url": "https://api.anthropic.com/v1",
+            "api_key": "sk-ant-secret5678",
+            "model_name": "claude-sonnet-4-20250514",
+            "temperature": 0.1,
+            "is_default": false
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let id2 = p2["id"].as_i64().unwrap();
+
+    // List verifies masking & secret redaction
+    let (s, list_res) = send_json(&app, "GET", "/api/llm/profiles", Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let raw_list = serde_json::to_string(&list_res).unwrap();
+    assert!(!raw_list.contains("sk-deepseek-secret1234"));
+    assert!(!raw_list.contains("sk-ant-secret5678"));
+    assert_eq!(list_res["active_profile_id"], id1);
+
+    // Switch default model to Claude
+    let (s, act_res) = send_json(
+        &app,
+        "POST",
+        &format!("/api/llm/profiles/{id2}/activate"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(act_res["active_profile_id"], id2);
+
+    // Update profile 2 without sending api_key -> preserves existing key
+    let (s, _) = send_json(
+        &app,
+        "PUT",
+        &format!("/api/llm/profiles/{id2}"),
+        Some(&token),
+        Some(json!({
+            "name": "Claude Sonnet 4",
+            "provider": "anthropic",
+            "base_url": "https://api.anthropic.com/v1",
+            "model_name": "claude-sonnet-4-20250514",
+            "temperature": 0.15
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, after_list) = send_json(&app, "GET", "/api/llm/profiles", Some(&token), None).await;
+    let claude_item = after_list["items"].as_array().unwrap().iter().find(|x| x["id"] == id2).unwrap();
+    assert_eq!(claude_item["api_key_configured"], true);
+    assert_eq!(claude_item["api_key_hint"], "sk-a****5678");
+
+    // Immutable history logged LLM changes cleanly with redacted secrets and valid SHA-256 chain
+    let (_, hist_res) = send_json(&app, "GET", "/api/history?entity_type=llm_profile", Some(&token), None).await;
+    let raw_hist = serde_json::to_string(&hist_res).unwrap();
+    assert!(!raw_hist.contains("sk-deepseek-secret1234"));
+    assert!(!raw_hist.contains("sk-ant-secret5678"));
+    assert_eq!(hist_res["items"].as_array().unwrap().len(), 4);
+
+    let (_, verify) = send_json(&app, "GET", "/api/history/verify", Some(&token), None).await;
+    assert_eq!(verify["valid"], true);
 }

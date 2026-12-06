@@ -16,6 +16,8 @@
     projects: [],
     activeProjectId: null,
     activeProjectDetail: null,
+    familyMembers: [],
+    llmProfiles: [],
     settings: {},
     version: "1.26.12",
   };
@@ -315,8 +317,27 @@
   }
 
   /* ---------------- Disputes & AI Boundary Ruling ---------------- */
+  const PROVIDER_LABEL = {
+    openai_compatible: "OpenAI 兼容",
+    anthropic: "Anthropic Claude",
+    gemini: "Google Gemini",
+  };
+  const LLM_PRESETS = {
+    deepseek: { name: "DeepSeek Chat", provider: "openai_compatible", base_url: "https://api.deepseek.com/v1", model_name: "deepseek-chat" },
+    openai: { name: "OpenAI GPT-4o-mini", provider: "openai_compatible", base_url: "https://api.openai.com/v1", model_name: "gpt-4o-mini" },
+    anthropic: { name: "Claude Sonnet", provider: "anthropic", base_url: "https://api.anthropic.com/v1", model_name: "claude-sonnet-4-20250514" },
+    gemini: { name: "Gemini 2.5 Flash", provider: "gemini", base_url: "https://generativelanguage.googleapis.com/v1beta", model_name: "gemini-2.5-flash" },
+    glm: { name: "智谱 GLM-4", provider: "openai_compatible", base_url: "https://open.bigmodel.cn/api/paas/v4", model_name: "glm-4-plus" },
+    qwen: { name: "通义千问 Qwen", provider: "openai_compatible", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model_name: "qwen-plus" },
+    ollama: { name: "本地 Ollama", provider: "openai_compatible", base_url: "http://127.0.0.1:11434/v1", model_name: "qwen2.5:14b" },
+  };
+
   async function renderDisputesTab() {
-    const res = await api("/api/disputes");
+    const [res, llmRes] = await Promise.all([
+      api("/api/disputes"),
+      api("/api/llm/profiles").catch(() => ({ items: [] })),
+    ]);
+    state.llmProfiles = llmRes.items || [];
     state.disputes = res.items || [];
     if (!state.disputes.length) {
       state.activeDisputeId = null;
@@ -449,9 +470,9 @@
         <div class="card-header">
           <h3>AI 五步边界裁决（拒绝 50/50 和稀泥）</h3>
           <div class="btn-group">
-            <select id="ai-engine-select" style="width:auto;">
-              <option value="auto">智能引擎（已配AI优先）</option>
-              <option value="llm">仅用外部大模型 AI</option>
+            <select id="ai-profile-select" style="width:auto;">
+              <option value="auto">智能默认（默认大模型优先）</option>
+              ${(state.llmProfiles || []).map((p) => `<option value="profile:${p.id}" ${p.is_default ? "selected" : ""}>${p.is_default ? "★ " : ""}${esc(p.name)} · ${esc(p.model_name)}</option>`).join("")}
               <option value="rules">内置五步边界规则引擎</option>
             </select>
             <button class="btn btn-primary btn-sm" onclick="window.__homeos.runAdjudicate()" type="button">发起 AI 分步裁决</button>
@@ -547,14 +568,44 @@
     archived: ["已归档", ""],
   };
   const UPD_TYPE_LABEL = { progress: "常规进展", milestone: "重要里程碑", blocker: "阻碍/风险", note: "备忘补充" };
+  const SAT_LABEL = {
+    satisfied: ["满意", "ok"],
+    partially_satisfied: ["部分满意", "warn"],
+    unsatisfied: ["不满意", "danger"],
+  };
+  const STANCE_LABEL = {
+    approve: ["认可", "ok"],
+    oppose: ["反对", "danger"],
+    reserve: ["持保留意见", "warn"],
+  };
+  const RES_TARGET_LABEL = {
+    result_progress: "针对效果 / 进度",
+    plan_approach: "针对计划 / 思路",
+    both: "效果与计划均有保留",
+  };
+
+  function renderReviewSummaryBadge(p) {
+    if (!p.latest_review_stance) return `<span class="badge">待复核</span>`;
+    const [stTxt, stCls] = STANCE_LABEL[p.latest_review_stance] || [p.latest_review_stance, ""];
+    const [satTxt] = SAT_LABEL[p.latest_review_satisfaction] || [p.latest_review_satisfaction || "", ""];
+    const targetTxt =
+      p.latest_review_stance === "reserve" && p.latest_review_reservation_target
+        ? `(${RES_TARGET_LABEL[p.latest_review_reservation_target] || p.latest_review_reservation_target})`
+        : "";
+    return `<span class="badge ${stCls}">${stTxt}${targetTxt} · ${satTxt}</span>`;
+  }
 
   async function renderProjectsTab() {
-    const res = await api("/api/projects");
+    const [res, fam] = await Promise.all([
+      api("/api/projects"),
+      api("/api/family/members").catch(() => ({ members: [] })),
+    ]);
+    state.familyMembers = fam.members || [];
     state.projects = res.items || [];
     if (!state.projects.length) {
       state.activeProjectId = null;
       $("project-list").innerHTML = `<div class="card muted">暂无家庭项目，点击右上角「新建家庭项目」。</div>`;
-      $("project-detail-pane").innerHTML = `<div class="card muted">创建家庭项目后，可随时追加进展、修改本人提交内容，同时完整保留不可篡改历史。</div>`;
+      $("project-detail-pane").innerHTML = `<div class="card muted">创建家庭项目后，可明确指定负责人与复核人，追踪进度、提交复核立场与依据，并完整保留不可篡改历史。</div>`;
       return;
     }
     if (!state.activeProjectId || !state.projects.some((p) => p.id === state.activeProjectId)) {
@@ -569,7 +620,11 @@
             <span class="badge ${stCls}">${stTxt}</span>
           </div>
           <div class="progress-track" style="margin:6px 0;"><div class="progress-fill" style="width:${Math.min(100, p.progress_pct)}%"></div></div>
-          <div class="muted" style="font-size:11px;">${esc(p.category)} · 进度 ${p.progress_pct}% · 进展 ${p.updates_count} 条</div>
+          <div class="muted" style="font-size:11px;">负责：${esc(p.owner_name)} · 复核：${esc(p.reviewer_name || "未指定")} · 进度 ${p.progress_pct}%</div>
+          <div style="margin-top:4px;display:flex;justify-content:space-between;align-items:center;gap:4px;">
+            ${renderReviewSummaryBadge(p)}
+            <span class="muted" style="font-size:11px;">进展 ${p.updates_count} · 复核 ${p.reviews_count || 0}</span>
+          </div>
         </button>`;
       })
       .join("");
@@ -581,6 +636,7 @@
     state.activeProjectDetail = res;
     const p = res.project;
     const updates = res.updates || [];
+    const reviews = res.reviews || [];
     const history = res.history || [];
     const [stTxt, stCls] = PROJ_STATUS_LABEL[p.status] || [p.status, ""];
 
@@ -606,6 +662,35 @@
           .join("")
       : `<div class="muted">暂无进展记录，点击「追加进展」开始追踪。</div>`;
 
+    const revHtml = reviews.length
+      ? reviews
+          .map((r) => {
+            const [satTxt, satCls] = SAT_LABEL[r.satisfaction] || [r.satisfaction, ""];
+            const [stanceTxt, stanceCls] = STANCE_LABEL[r.stance] || [r.stance, ""];
+            const resTargetTxt = r.stance === "reserve" && r.reservation_target
+              ? `<span class="badge warn">保留针对：${esc(RES_TARGET_LABEL[r.reservation_target] || r.reservation_target)}</span>`
+              : "";
+            return `<div class="arg-card">
+              <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center;">
+                <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                  <strong>复核人：${esc(r.reviewer_name)}</strong>
+                  <span class="badge ${satCls}">满意度：${satTxt}</span>
+                  <span class="badge ${stanceCls}">立场：${stanceTxt}</span>
+                  ${resTargetTxt}
+                  <span class="badge">v${r.revision_no}</span>
+                </div>
+                <span class="muted" style="font-size:11px;">核查进度 ${r.progress_pct_at_review}% · ${esc(r.updated_at.slice(0, 19).replace("T", " "))}</span>
+              </div>
+              <div style="font-size:13px;margin:8px 0 4px;"><strong>客观依据：</strong>${esc(r.evidence_basis)}</div>
+              ${r.comment ? `<div style="font-size:12px;margin-bottom:6px;" class="muted"><strong>补充意见：</strong>${esc(r.comment)}</div>` : ""}
+              <div style="display:flex;justify-content:flex-end;font-size:11px;" class="muted">
+                ${r.can_edit ? `<button class="btn btn-ghost btn-sm" onclick="window.__homeos.openProjectReviewModal(${r.id})" type="button">修订复核意见</button>` : `<span>（非本人复核只读）</span>`}
+              </div>
+            </div>`;
+          })
+          .join("")
+      : `<div class="muted">暂未提交复核结论，请指定复核人根据进展客观依据发表「认可 / 反对 / 持保留意见」。</div>`;
+
     const histHtml = history.length
       ? history
           .map(
@@ -627,15 +712,27 @@
         <div class="card-header">
           <div>
             <h3 style="margin:0;">${esc(p.title)}</h3>
-            <div class="muted" style="font-size:12px;margin-top:3px;">${esc(p.category)} · 负责人：${esc(p.owner_name)} · 目标日：${esc(p.target_date || "未设")}</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+              <span class="badge ok">负责人：${esc(p.owner_name)}</span>
+              <span class="badge warn">复核人：${esc(p.reviewer_name || "任意成员(未专人锁定)")}</span>
+              <span class="badge">${esc(p.category)} · 目标日 ${esc(p.target_date || "未设")}</span>
+            </div>
           </div>
           <div class="btn-group">
             <span class="badge ${stCls}">${stTxt} (${p.progress_pct}%)</span>
-            <button class="btn btn-secondary btn-sm" onclick="window.__homeos.openProjectModal(true)" type="button">编辑项目内容</button>
+            <button class="btn btn-secondary btn-sm" onclick="window.__homeos.openProjectModal(true)" type="button">编辑分工与进度</button>
           </div>
         </div>
         <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, p.progress_pct)}%"></div></div>
         <div style="font-size:13px;margin-top:6px;">${esc(p.description || "暂无详细说明")}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>复核人评价、依据与立场</h3>
+          ${res.can_review ? `<button class="btn btn-primary btn-sm" onclick="window.__homeos.openProjectReviewModal(null)" type="button">+ 提交复核意见</button>` : `<span class="badge">仅指定复核人(${esc(p.reviewer_name)})可提交</span>`}
+        </div>
+        ${revHtml}
       </div>
 
       <div class="card">
@@ -658,21 +755,35 @@
 
   function openProjectModal(isEdit = false) {
     const existing = isEdit ? state.activeProjectDetail?.project : null;
-    openModal(existing ? "修改项目内容与进度" : "新建家庭项目",
+    const memberOpts = (selectedId) =>
+      `<option value="">-- 手动填写或公用角色 --</option>` +
+      (state.familyMembers || [])
+        .map((m) => `<option value="${m.id}" ${Number(selectedId) === m.id ? "selected" : ""}>${esc(m.display_name)} (${esc(m.username)})</option>`)
+        .join("");
+
+    openModal(existing ? "修改项目内容、分工与进度" : "新建家庭项目（区分负责人与复核人）",
       `<div class="field-row"><label>项目名称</label><input id="m-pj-title" required value="${esc(existing?.title || "")}" placeholder="如：客厅儿童学习角改造" /></div>
        <div class="field-row"><label>类别</label><input id="m-pj-cat" required value="${esc(existing?.category || "居家建设")}" /></div>
        <div class="field-row"><label>状态</label><select id="m-pj-st">${Object.entries(PROJ_STATUS_LABEL).map(([k, [v]]) => `<option value="${k}" ${existing?.status === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
        <div class="field-row"><label>当前进度(%)</label><input id="m-pj-pct" type="number" min="0" max="100" required value="${existing?.progress_pct ?? 0}" /></div>
-       <div class="field-row"><label>负责人</label><input id="m-pj-owner" value="${esc(existing?.owner_name || state.user.display_name)}" /></div>
+       <div class="field-row"><label>负责人账号</label><select id="m-pj-owner-id">${memberOpts(existing?.owner_user_id)}</select></div>
+       <div class="field-row"><label>负责人名称</label><input id="m-pj-owner" value="${esc(existing?.owner_name || state.user.display_name)}" /></div>
+       <div class="field-row"><label>复核人账号</label><select id="m-pj-rev-id">${memberOpts(existing?.reviewer_user_id)}</select></div>
+       <div class="field-row"><label>复核人名称</label><input id="m-pj-rev" value="${esc(existing?.reviewer_name || "")}" placeholder="选定账号则仅该复核人可提交评价" /></div>
        <div class="field-row"><label>目标日期</label><input id="m-pj-date" type="date" value="${esc(existing?.target_date || "")}" /></div>
        <div class="field-row"><label>项目说明</label><textarea id="m-pj-desc" rows="3">${esc(existing?.description || "")}</textarea></div>`,
       async () => {
+        const oid = $("m-pj-owner-id").value ? Number($("m-pj-owner-id").value) : null;
+        const rid = $("m-pj-rev-id").value ? Number($("m-pj-rev-id").value) : null;
         const p = {
           title: $("m-pj-title").value.trim(),
           category: $("m-pj-cat").value.trim(),
           status: $("m-pj-st").value,
           progress_pct: Number($("m-pj-pct").value || 0),
+          owner_user_id: oid,
           owner_name: $("m-pj-owner").value.trim(),
+          reviewer_user_id: rid,
+          reviewer_name: $("m-pj-rev").value.trim(),
           target_date: $("m-pj-date").value,
           description: $("m-pj-desc").value.trim(),
         };
@@ -686,6 +797,51 @@
         }
         await renderProjectsTab();
       });
+
+    $("m-pj-owner-id").onchange = () => {
+      const m = (state.familyMembers || []).find((x) => x.id === Number($("m-pj-owner-id").value));
+      if (m) $("m-pj-owner").value = m.display_name;
+    };
+    $("m-pj-rev-id").onchange = () => {
+      const m = (state.familyMembers || []).find((x) => x.id === Number($("m-pj-rev-id").value));
+      if (m) $("m-pj-rev").value = m.display_name;
+    };
+  }
+
+  function openProjectReviewModal(reviewId = null) {
+    const existing = reviewId ? (state.activeProjectDetail?.reviews || []).find((r) => r.id === reviewId) : null;
+    const curPct = state.activeProjectDetail?.project?.progress_pct ?? 0;
+    const curStance = existing?.stance || "approve";
+    openModal(existing ? "修订复核意见（改前记录永久保留）" : "提交项目复核意见",
+      `<div class="field-row"><label>核查时进度(%)</label><input id="m-pr-pct" type="number" min="0" max="100" required value="${existing ? existing.progress_pct_at_review : curPct}" /></div>
+       <div class="field-row"><label>复核人满意度</label><select id="m-pr-sat">${Object.entries(SAT_LABEL).map(([k, [v]]) => `<option value="${k}" ${existing?.satisfaction === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>复核立场</label><select id="m-pr-stance">${Object.entries(STANCE_LABEL).map(([k, [v]]) => `<option value="${k}" ${curStance === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row ${curStance === "reserve" ? "" : "hidden"}" id="m-pr-res-row"><label>保留意见针对维度</label><select id="m-pr-target"><option value="result_progress" ${existing?.reservation_target === "result_progress" ? "selected" : ""}>针对实际效果 / 当前进度</option><option value="plan_approach" ${existing?.reservation_target === "plan_approach" ? "selected" : ""}>针对推进计划 / 实施思路</option><option value="both" ${existing?.reservation_target === "both" ? "selected" : ""}>对效果进度与计划思路均有保留</option></select></div>
+       <div class="field-row"><label>客观依据（必填）</label><textarea id="m-pr-basis" rows="3" required placeholder="写出支撑评价的账单、验收事实或契约条文">${esc(existing?.evidence_basis || "")}</textarea></div>
+       <div class="field-row"><label>补充意见/改进建议</label><textarea id="m-pr-comment" rows="3" placeholder="如：效果达标但后续思路需微调">${esc(existing?.comment || "")}</textarea></div>`,
+      async () => {
+        const stance = $("m-pr-stance").value;
+        const p = {
+          progress_pct_at_review: Number($("m-pr-pct").value || 0),
+          satisfaction: $("m-pr-sat").value,
+          stance,
+          reservation_target: stance === "reserve" ? $("m-pr-target").value : "",
+          evidence_basis: $("m-pr-basis").value.trim(),
+          comment: $("m-pr-comment").value.trim(),
+        };
+        if (existing) {
+          await api(`/api/projects/${state.activeProjectId}/reviews/${existing.id}`, { method: "PUT", body: JSON.stringify(p) });
+          showToast("复核意见已修订并记入不可篡改历史");
+        } else {
+          await api(`/api/projects/${state.activeProjectId}/reviews`, { method: "POST", body: JSON.stringify(p) });
+          showToast("复核意见已提交");
+        }
+        await renderProjectsTab();
+      });
+
+    $("m-pr-stance").onchange = () => {
+      $("m-pr-res-row").classList.toggle("hidden", $("m-pr-stance").value !== "reserve");
+    };
   }
 
   function openProjectUpdateModal(updId = null) {
@@ -761,20 +917,54 @@
 
   /* ---------------- Settings & Family Members & Diagnostics ---------------- */
   async function renderSettings() {
-    const [res, fam] = await Promise.all([api("/api/settings"), api("/api/family/members")]);
+    const [res, fam, llmRes] = await Promise.all([
+      api("/api/settings"),
+      api("/api/family/members"),
+      api("/api/llm/profiles"),
+    ]);
     state.settings = res.settings || {};
+    state.familyMembers = fam.members || [];
+    state.llmProfiles = llmRes.items || [];
     $("set-family-name").value = state.settings.family_name || "家庭财富与决策中心";
     $("set-usd-cny").value = state.settings.fx_usd_cny || "7.20";
     $("set-hkd-cny").value = state.settings.fx_hkd_cny || "0.92";
-    $("set-ai-url").value = state.settings.ai_base_url || "";
-    $("set-ai-key").value = "";
-    $("set-ai-model").value = state.settings.ai_model || "gpt-4o-mini";
-    $("ai-key-status-badge").textContent = res.ai_api_key_configured ? "已配置密钥" : "未配置Key(用规则引擎)";
-    $("ai-key-status-badge").className = `badge ${res.ai_api_key_configured ? "ok" : ""}`;
     $("active-origin-text").textContent = window.location.origin;
 
+    const activeP = state.llmProfiles.find((p) => p.is_default);
+    $("active-llm-badge").textContent = activeP
+      ? `默认：${activeP.name} (${activeP.model_name})`
+      : res.ai_api_key_configured
+      ? `兼容旧配置 (${state.settings.ai_model || "未命名"})`
+      : "未启用外接LLM(走内置引擎)";
+    $("active-llm-badge").className = `badge ${activeP || res.ai_api_key_configured ? "ok" : ""}`;
+
+    $("llm-profiles-box").innerHTML = state.llmProfiles.length
+      ? state.llmProfiles
+          .map(
+            (p) => `<div class="arg-card" style="${p.is_default ? "border-color:var(--accent);" : ""}">
+              <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center;">
+                <div>
+                  <strong>${esc(p.name)}</strong>
+                  <span class="badge">${esc(PROVIDER_LABEL[p.provider] || p.provider)}</span>
+                  <span class="badge">${esc(p.model_name)}</span>
+                  ${p.is_default ? `<span class="badge ok">当前默认</span>` : ""}
+                </div>
+                <span class="muted" style="font-size:11px;">Key: ${p.api_key_configured ? esc(p.api_key_hint) : "未填"}</span>
+              </div>
+              <div class="muted" style="font-size:11px;margin:4px 0;">${esc(p.base_url)} · T=${p.temperature}</div>
+              <div class="btn-group">
+                ${p.is_default ? "" : `<button class="btn btn-primary btn-sm" onclick="window.__homeos.activateLlmProfile(${p.id})" type="button">设为默认并切换</button>`}
+                <button class="btn btn-secondary btn-sm" onclick="window.__homeos.testLlmProfile(${p.id})" type="button">测试连通</button>
+                <button class="btn btn-ghost btn-sm" onclick="window.__homeos.openLlmProfileModal(${p.id})" type="button">编辑</button>
+                <button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteLlmProfile(${p.id})" type="button">删除</button>
+              </div>
+            </div>`
+          )
+          .join("")
+      : `<div class="muted" style="font-size:13px;">尚未添加大模型配置，点击右上角「+ 添加大模型」即可录入多套模型（如 DeepSeek、GPT、Claude、Gemini 等）随时切换。</div>`;
+
     $("family-invite-badge").textContent = fam.invite_code ? `邀请码：${fam.invite_code}` : "普通成员";
-    const rows = (fam.members || [])
+    const rows = state.familyMembers
       .map(
         (m) => `<tr><td>${esc(m.display_name)}</td><td><code>${esc(m.username)}</code></td><td><span class="badge">${esc(SIDE_LABEL[m.party_side] || m.party_side)}</span></td><td>${m.is_admin ? "管理员" : "成员"}</td></tr>`
       )
@@ -784,11 +974,55 @@
           <button class="btn btn-primary btn-sm" onclick="window.__homeos.openCreateMemberModal()" type="button">+ 直接为伴侣开独立账号</button>
           <button class="btn btn-secondary btn-sm" onclick="window.__homeos.rotateInviteCode()" type="button">刷新邀请码</button>
         </div>`
-      : `<div class="muted" style="font-size:12px;">当前家庭共 ${(fam.members || []).length} 个独立账号共享同一账本与争议库。</div>`;
+      : `<div class="muted" style="font-size:12px;">当前家庭共 ${state.familyMembers.length} 个独立账号共享同一账本与争议库。</div>`;
     $("family-members-box").innerHTML = `
       <div class="table-wrap"><table class="data-table"><thead><tr><th>称呼</th><th>账号名</th><th>争议方</th><th>角色</th></tr></thead><tbody>${rows}</tbody></table></div>
       ${adminTools}
     `;
+  }
+
+  function openLlmProfileModal(profileId = null) {
+    const existing = profileId ? (state.llmProfiles || []).find((p) => p.id === profileId) : null;
+    openModal(existing ? "编辑大模型配置" : "添加大模型配置",
+      `${existing ? "" : `<div class="field-row"><label>快捷预设</label><select id="m-llm-preset"><option value="">-- 选择常用模型一键填充 --</option>${Object.entries(LLM_PRESETS).map(([k, v]) => `<option value="${k}">${esc(v.name)} (${esc(v.model_name)})</option>`).join("")}</select></div>`}
+       <div class="field-row"><label>显示名称</label><input id="m-llm-name" required value="${esc(existing?.name || "")}" placeholder="如：DeepSeek V3 裁判" /></div>
+       <div class="field-row"><label>协议类型</label><select id="m-llm-provider">${Object.entries(PROVIDER_LABEL).map(([k, v]) => `<option value="${k}" ${existing?.provider === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>API Base URL</label><input id="m-llm-url" type="url" required value="${esc(existing?.base_url || "https://api.openai.com/v1")}" /></div>
+       <div class="field-row"><label>模型 ID</label><input id="m-llm-model" required value="${esc(existing?.model_name || "gpt-4o-mini")}" /></div>
+       <div class="field-row"><label>API Key</label><input id="m-llm-key" type="password" ${existing ? "" : "required"} placeholder="${existing ? "留空保持原密钥不变" : "填入该模型的 API Key"}" /></div>
+       <div class="field-row"><label>温度 (0~2)</label><input id="m-llm-temp" type="number" step="0.1" min="0" max="2" value="${existing?.temperature ?? 0.2}" /></div>
+       <div class="field-row"><label>设为默认</label><select id="m-llm-def"><option value="true" ${existing?.is_default ? "selected" : ""}>是（立即切换为此模型）</option><option value="false" ${!existing?.is_default ? "selected" : ""}>否（仅保存备选）</option></select></div>`,
+      async () => {
+        const keyVal = $("m-llm-key").value.trim();
+        const p = {
+          name: $("m-llm-name").value.trim(),
+          provider: $("m-llm-provider").value,
+          base_url: $("m-llm-url").value.trim(),
+          model_name: $("m-llm-model").value.trim(),
+          api_key: keyVal || null,
+          temperature: Number($("m-llm-temp").value || 0.2),
+          is_default: $("m-llm-def").value === "true",
+        };
+        if (existing) {
+          await api(`/api/llm/profiles/${existing.id}`, { method: "PUT", body: JSON.stringify(p) });
+          showToast("模型配置已更新");
+        } else {
+          await api("/api/llm/profiles", { method: "POST", body: JSON.stringify(p) });
+          showToast("大模型配置已添加");
+        }
+        await renderSettings();
+      });
+
+    if ($("m-llm-preset")) {
+      $("m-llm-preset").onchange = () => {
+        const pre = LLM_PRESETS[$("m-llm-preset").value];
+        if (!pre) return;
+        $("m-llm-name").value = pre.name;
+        $("m-llm-provider").value = pre.provider;
+        $("m-llm-url").value = pre.base_url;
+        $("m-llm-model").value = pre.model_name;
+      };
+    }
   }
 
   async function renderDiagnostics() {
@@ -1036,6 +1270,29 @@
     selectProject: (id) => { state.activeProjectId = id; renderProjectsTab().catch((e) => showToast(e.message, true)); },
     openProjectModal,
     openProjectUpdateModal,
+    openProjectReviewModal,
+    openLlmProfileModal,
+    activateLlmProfile: async (id) => {
+      try {
+        const r = await api(`/api/llm/profiles/${id}/activate`, { method: "POST" });
+        showToast(`已切换默认大模型：${r.model_name}`);
+        await renderSettings();
+      } catch (e) { showToast(e.message, true); }
+    },
+    testLlmProfile: async (id) => {
+      try {
+        showToast("正在测试大模型连通性...");
+        const r = await api(`/api/llm/profiles/${id}/test`, { method: "POST" });
+        showToast(`连通成功 (${r.model_name}): ${r.reply}`);
+      } catch (e) { showToast(e.message, true); }
+    },
+    deleteLlmProfile: async (id) => {
+      if (confirm("确认删除此大模型配置？")) try {
+        await api(`/api/llm/profiles/${id}`, { method: "DELETE" });
+        showToast("大模型配置已删除");
+        await renderSettings();
+      } catch (e) { showToast(e.message, true); }
+    },
     editDispute: () => openDisputeModal(state.activeDisputeDetail?.dispute),
     deleteDispute: async (id) => { if (confirm("确认删除该争议及其全部裁决记录？")) try { await api(`/api/disputes/${id}`, { method: "DELETE" }); state.activeDisputeId = null; await renderDisputesTab(); } catch (e) { showToast(e.message, true); } },
     openArgModal,
@@ -1046,9 +1303,12 @@
     selectRulingRound: (idx) => { state.activeRulingIdx = idx; loadDisputeDetail(state.activeDisputeId); },
     runAdjudicate: async () => {
       try {
-        const engine = $("ai-engine-select")?.value || "auto";
+        const sel = $("ai-profile-select")?.value || "auto";
+        const bodyPayload = sel.startsWith("profile:")
+          ? { engine: "llm", llm_profile_id: Number(sel.slice(8)) }
+          : { engine: sel };
         showToast("正在进行五步边界核验与裁决...");
-        await api(`/api/disputes/${state.activeDisputeId}/adjudicate`, { method: "POST", body: JSON.stringify({ engine }) });
+        await api(`/api/disputes/${state.activeDisputeId}/adjudicate`, { method: "POST", body: JSON.stringify(bodyPayload) });
         state.activeRulingIdx = 0;
         showToast("裁决书已生成");
         await renderDisputesTab();
@@ -1236,28 +1496,7 @@
       } catch (e) { showToast(e.message, true); }
     };
 
-    $("ai-settings-form").onsubmit = async (ev) => {
-      ev.preventDefault();
-      try {
-        await api("/api/settings", {
-          method: "PUT",
-          body: JSON.stringify({
-            ai_base_url: $("set-ai-url").value.trim(),
-            ai_api_key: $("set-ai-key").value.trim(),
-            ai_model: $("set-ai-model").value.trim(),
-          }),
-        });
-        showToast("AI 裁判配置已保存");
-        await renderSettings();
-      } catch (e) { showToast(e.message, true); }
-    };
-
-    $("test-ai-btn").onclick = async () => {
-      try {
-        const r = await api("/api/ai/test", { method: "POST" });
-        showToast(`AI 接口连通成功 (${r.model})`);
-      } catch (e) { showToast(e.message, true); }
-    };
+    $("new-llm-profile-btn").onclick = () => openLlmProfileModal(null);
 
     $("password-form").onsubmit = async (ev) => {
       ev.preventDefault();

@@ -253,7 +253,10 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             category TEXT NOT NULL DEFAULT '家庭事务',
             status TEXT NOT NULL DEFAULT 'in_progress',
             progress_pct INTEGER NOT NULL DEFAULT 0,
+            owner_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
             owner_name TEXT NOT NULL DEFAULT '家庭共有',
+            reviewer_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            reviewer_name TEXT NOT NULL DEFAULT '',
             target_date TEXT NOT NULL DEFAULT '',
             description TEXT NOT NULL DEFAULT '',
             created_by_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
@@ -262,6 +265,41 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_family_projects_family ON family_projects(family_id);
+
+        CREATE TABLE IF NOT EXISTS project_reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL REFERENCES family_projects(id) ON DELETE CASCADE,
+            reviewer_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            reviewer_name TEXT NOT NULL,
+            reviewer_side TEXT NOT NULL,
+            progress_pct_at_review INTEGER NOT NULL DEFAULT 0,
+            satisfaction TEXT NOT NULL,
+            stance TEXT NOT NULL,
+            reservation_target TEXT NOT NULL DEFAULT '',
+            evidence_basis TEXT NOT NULL,
+            comment TEXT NOT NULL DEFAULT '',
+            revision_no INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_project_reviews_proj ON project_reviews(project_id);
+
+        CREATE TABLE IF NOT EXISTS llm_profiles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            family_id INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            provider TEXT NOT NULL DEFAULT 'openai_compatible',
+            base_url TEXT NOT NULL,
+            api_key TEXT NOT NULL DEFAULT '',
+            model_name TEXT NOT NULL,
+            temperature REAL NOT NULL DEFAULT 0.2,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_llm_profiles_family ON llm_profiles(family_id);
 
         CREATE TABLE IF NOT EXISTS project_updates (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -316,6 +354,39 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         ",
     )
     .context("failed to initialize database schema")?;
+    ensure_column(
+        conn,
+        "family_projects",
+        "owner_user_id",
+        "INTEGER REFERENCES users(id) ON DELETE SET NULL",
+    )?;
+    ensure_column(
+        conn,
+        "family_projects",
+        "reviewer_user_id",
+        "INTEGER REFERENCES users(id) ON DELETE SET NULL",
+    )?;
+    ensure_column(
+        conn,
+        "family_projects",
+        "reviewer_name",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == column) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}"),
+            [],
+        )
+        .with_context(|| format!("failed to add column {column} to {table}"))?;
+    }
     Ok(())
 }
 

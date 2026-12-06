@@ -5,12 +5,14 @@ use axum::{
 use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::time::Duration as StdDuration;
 
 use crate::{
     auth::AuthSession,
     error::AppError,
-    routes::{get_setting, projects_history::record_history},
+    routes::{
+        llm::{call_llm_chat, resolve_llm_config, ResolvedLlmConfig},
+        projects_history::record_history,
+    },
     state::AppState,
 };
 
@@ -148,6 +150,7 @@ pub struct ArgumentPayload {
 pub struct AdjudicatePayload {
     #[serde(default = "default_auto")]
     pub engine: String,
+    pub llm_profile_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -951,9 +954,7 @@ struct AdjudicateContext {
     side_b_label: String,
     arguments: Vec<DisputeArgumentDto>,
     reflections: Vec<DisputeReflectionDto>,
-    ai_base_url: String,
-    ai_api_key: String,
-    ai_model: String,
+    llm_config: Option<ResolvedLlmConfig>,
 }
 
 pub async fn adjudicate_dispute(
@@ -962,9 +963,12 @@ pub async fn adjudicate_dispute(
     Path(dispute_id): Path<i64>,
     payload: Option<Json<AdjudicatePayload>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let requested_engine = payload
-        .map(|p| p.0.engine.trim().to_lowercase())
+    let payload_val = payload.map(|p| p.0);
+    let requested_engine = payload_val
+        .as_ref()
+        .map(|p| p.engine.trim().to_lowercase())
         .unwrap_or_else(|| "auto".to_string());
+    let requested_profile_id = payload_val.as_ref().and_then(|p| p.llm_profile_id);
 
     let ctx = {
         let db = state
@@ -1027,6 +1031,12 @@ pub async fn adjudicate_dispute(
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let llm_config = if requested_engine == "rules" {
+            None
+        } else {
+            resolve_llm_config(&db, auth.family_id, requested_profile_id)?
+        };
+
         AdjudicateContext {
             title,
             category,
@@ -1036,32 +1046,45 @@ pub async fn adjudicate_dispute(
             side_b_label,
             arguments,
             reflections,
-            ai_base_url: get_setting(&db, "ai_base_url", ""),
-            ai_api_key: get_setting(&db, "ai_api_key", ""),
-            ai_model: get_setting(&db, "ai_model", "gpt-4o-mini"),
+            llm_config,
         }
     };
 
-    let has_llm_cfg = !ctx.ai_base_url.trim().is_empty() && !ctx.ai_api_key.trim().is_empty();
     let (engine_used, model_name, mut result) = if requested_engine == "llm" {
-        if !has_llm_cfg {
+        let Some(cfg) = ctx.llm_config.as_ref() else {
             return Err(AppError::BadRequest(
-                "尚未在系统设置中配置 AI 接口地址与 API Key".to_string(),
+                "尚未配置可用的大模型，请在「设置 → 多大模型配置」中添加并启用".to_string(),
             ));
-        }
-        let llm_out = call_llm_adjudicator(&ctx).await?;
-        ("llm".to_string(), ctx.ai_model.clone(), llm_out)
-    } else if requested_engine == "auto" && has_llm_cfg {
-        match call_llm_adjudicator(&ctx).await {
-            Ok(llm_out) => ("llm".to_string(), ctx.ai_model.clone(), llm_out),
-            Err(err) => {
-                state.push_log(format!("LLM adjudication fallback to rules: {err}"));
-                (
-                    "rules".to_string(),
-                    "homeos-boundary-engine-v1".to_string(),
-                    run_boundary_rule_engine(&ctx),
-                )
+        };
+        let llm_out = call_llm_adjudicator(cfg, &ctx).await?;
+        (
+            "llm".to_string(),
+            format!("{} ({})", cfg.model_name, cfg.profile_name),
+            llm_out,
+        )
+    } else if requested_engine == "auto" {
+        if let Some(cfg) = ctx.llm_config.as_ref() {
+            match call_llm_adjudicator(cfg, &ctx).await {
+                Ok(llm_out) => (
+                    "llm".to_string(),
+                    format!("{} ({})", cfg.model_name, cfg.profile_name),
+                    llm_out,
+                ),
+                Err(err) => {
+                    state.push_log(format!("LLM adjudication fallback to rules: {err}"));
+                    (
+                        "rules".to_string(),
+                        "homeos-boundary-engine-v1".to_string(),
+                        run_boundary_rule_engine(&ctx),
+                    )
+                }
             }
+        } else {
+            (
+                "rules".to_string(),
+                "homeos-boundary-engine-v1".to_string(),
+                run_boundary_rule_engine(&ctx),
+            )
         }
     } else {
         (
@@ -1485,14 +1508,10 @@ fn run_boundary_rule_engine(ctx: &AdjudicateContext) -> LlmRulingOutput {
     }
 }
 
-async fn call_llm_adjudicator(ctx: &AdjudicateContext) -> Result<LlmRulingOutput, AppError> {
-    let base = ctx.ai_base_url.trim().trim_end_matches('/');
-    let endpoint = if base.ends_with("/chat/completions") {
-        base.to_string()
-    } else {
-        format!("{base}/chat/completions")
-    };
-
+async fn call_llm_adjudicator(
+    cfg: &ResolvedLlmConfig,
+    ctx: &AdjudicateContext,
+) -> Result<LlmRulingOutput, AppError> {
     let args_json = serde_json::to_string_pretty(&ctx.arguments)
         .map_err(|e| AppError::Internal(e.to_string()))?;
     let refs_json = serde_json::to_string_pretty(&ctx.reflections)
@@ -1543,46 +1562,8 @@ JSON Schema:
         refs_json
     );
 
-    let client = reqwest::Client::builder()
-        .timeout(StdDuration::from_secs(35))
-        .build()
-        .map_err(|e| AppError::Internal(format!("http client init failed: {e}")))?;
-
-    let req_body = serde_json::json!({
-        "model": ctx.ai_model,
-        "temperature": 0.2,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_prompt }
-        ]
-    });
-
-    let resp = client
-        .post(&endpoint)
-        .bearer_auth(ctx.ai_api_key.trim())
-        .json(&req_body)
-        .send()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("调用 AI 接口失败: {e}")))?;
-
-    let status = resp.status();
-    let resp_val: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("解析 AI 响应失败: {e}")))?;
-
-    if !status.is_success() {
-        return Err(AppError::BadRequest(format!(
-            "AI 服务返回错误 ({status}): {}",
-            resp_val
-        )));
-    }
-
-    let raw_content = resp_val["choices"][0]["message"]["content"]
-        .as_str()
-        .ok_or_else(|| AppError::BadRequest("AI 响应中缺少 choices[0].message.content".to_string()))?;
-
-    let cleaned = extract_json_object(raw_content);
+    let raw_content = call_llm_chat(cfg, system_prompt, &user_prompt, Some(2400)).await?;
+    let cleaned = extract_json_object(&raw_content);
     serde_json::from_str::<LlmRulingOutput>(cleaned)
         .map_err(|e| AppError::BadRequest(format!("AI 返回 JSON 结构不符合要求: {e}")))
 }
