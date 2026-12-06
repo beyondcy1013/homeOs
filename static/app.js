@@ -1,0 +1,1310 @@
+(() => {
+  const THEME_KEY = "homeos_theme";
+  const state = {
+    tab: "overview",
+    subtabs: { finance: "fin-tx", invest: "inv-holdings", decisions: "dec-matrix" },
+    user: { username: "admin", display_name: "admin", party_side: "side_a", is_admin: true },
+    accounts: [],
+    holdings: [],
+    decisions: [],
+    resources: [],
+    targets: [],
+    disputes: [],
+    activeDisputeId: null,
+    activeDisputeDetail: null,
+    activeRulingIdx: 0,
+    projects: [],
+    activeProjectId: null,
+    activeProjectDetail: null,
+    settings: {},
+    version: "1.26.12",
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) =>
+    String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  const fmtCents = (c) => (Number(c || 0) / 100).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmtMoney = (v) => Number(v || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const todayStr = () => new Date().toISOString().slice(0, 10);
+  const monthStr = () => new Date().toISOString().slice(0, 7);
+
+  const ACCOUNT_TYPE_LABEL = {
+    bank: "储蓄卡", cash: "现金/货币", brokerage: "证券账户", alipay: "支付宝", wechat: "微信钱包", credit: "信用卡(负债)", loan: "贷款(负债)",
+  };
+  const CLASS_LABEL = { equity: "权益股票", fund: "基金ETF", bond: "固收债券", cash: "现金备用", other: "另类/黄金" };
+  const SIDE_LABEL = { side_a: "甲方", side_b: "乙方", member: "家庭成员" };
+  const ARG_TYPE_LABEL = {
+    bottom_line: "事前底线/契约",
+    evidence: "客观凭证/记录",
+    fact: "具体事实",
+    cost_impact: "财务/机会成本",
+    principle: "家庭原则主张",
+    emotion_need: "情绪/感受诉求",
+  };
+  const REFL_TYPE_LABEL = {
+    progress: "事后进展",
+    execution_check: "执行验收",
+    reflection: "复盘反思",
+    apology: "沟通修复",
+    agreement_update: "规则修订",
+  };
+
+  function applyTheme(mode) {
+    const val = ["auto", "light", "dark"].includes(mode) ? mode : "auto";
+    localStorage.setItem(THEME_KEY, val);
+    if (val === "auto") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.setAttribute("data-theme", val);
+    const label = val === "auto" ? "自动" : val === "dark" ? "深色" : "浅色";
+    if ($("theme-toggle-btn")) $("theme-toggle-btn").textContent = `主题：${label}`;
+    if ($("auth-theme-btn")) $("auth-theme-btn").textContent = `主题：${label}`;
+  }
+
+  function cycleTheme() {
+    const cur = localStorage.getItem(THEME_KEY) || "auto";
+    applyTheme(cur === "auto" ? "dark" : cur === "dark" ? "light" : "auto");
+  }
+
+  function showToast(msg, isError = false) {
+    const el = $("toast-banner");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    el.style.borderColor = isError ? "var(--red)" : "var(--accent)";
+    el.style.background = isError ? "var(--red-soft)" : "var(--accent-soft)";
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => el.classList.add("hidden"), 3800);
+  }
+
+  async function api(path, options = {}) {
+    const opts = {
+      credentials: "include",
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options,
+    };
+    const res = await fetch(path, opts);
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && !path.startsWith("/api/auth/")) {
+      showAuthGate(true, false);
+      throw new Error(data.error || "请先登录");
+    }
+    if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+    return data;
+  }
+
+  function showAuthGate(initialized, authenticated, info = {}) {
+    if (authenticated) {
+      state.user = {
+        username: info.username || "admin",
+        display_name: info.display_name || info.username || "admin",
+        party_side: info.party_side || "side_a",
+        is_admin: Boolean(info.is_admin),
+      };
+      $("auth-gate").classList.add("hidden");
+      $("app-shell").classList.remove("hidden");
+      $("current-user-label").textContent = state.user.display_name;
+      $("current-side-badge").textContent = SIDE_LABEL[state.user.party_side] || state.user.party_side;
+      $("sidebar-family-name").textContent = info.family_name || "HomeOS";
+      $("sidebar-version").textContent = `v${info.version || state.version}`;
+      $("active-origin-text").textContent = window.location.origin;
+      return;
+    }
+    $("app-shell").classList.add("hidden");
+    $("auth-gate").classList.remove("hidden");
+    $("auth-family-title").textContent = info.family_name || "HomeOS";
+    $("auth-version-badge").textContent = `v${info.version || state.version}`;
+    $("setup-panel").classList.toggle("hidden", initialized);
+    $("login-panel").classList.toggle("hidden", !initialized);
+  }
+
+  async function bootstrap() {
+    applyTheme(localStorage.getItem(THEME_KEY) || "auto");
+    $("tx-filter-month").value = monthStr();
+    $("budget-month").value = monthStr();
+    try {
+      const auth = await api("/api/auth/status");
+      state.version = auth.version || state.version;
+      if (auth.authenticated) {
+        showAuthGate(auth.initialized, true, auth);
+        await switchTab(state.tab);
+      } else {
+        showAuthGate(auth.initialized, false, auth);
+      }
+    } catch (e) {
+      showAuthGate(true, false, {});
+      showToast(e.message, true);
+    }
+  }
+
+  const TAB_META = {
+    overview: ["家庭财富总览", "实时汇总现金账户、投资组合、净资产、争议裁决与待办决策"],
+    projects: ["家庭项目与进展追踪", "查看各项事务实时进度，支持追加进展与修订本人提交内容，变更永久留痕"],
+    finance: ["财务与现金流", "管理多账户余额、日常收支、预算控制与月度储蓄率"],
+    invest: ["投资与再平衡", "追踪跨市场持仓盈亏、交易成本与大类资产配置偏离"],
+    disputes: ["家庭争议与 AI 五步裁判", "双方独立账号举证道理，AI 分步边界裁决（严禁和稀泥），沉淀事后进展与反思"],
+    decisions: ["家庭决策与资源", "重大事项加权评分决策矩阵，以及保单/房产/订阅到期管理"],
+    history: ["不可更改历史记录（SHA-256 哈希链）", "物理防修改防删除的家庭全量审计日志，支持随时校验哈希链完整性"],
+    settings: ["系统设置、家庭成员与 AI 配置", "管理同家庭双账号与邀请码、大模型裁判接口、汇率及数据备份"],
+    diagnostics: ["系统调试诊断", "服务探针、数据库统计与脱敏运行日志"],
+  };
+
+  async function switchTab(tab) {
+    state.tab = tab;
+    document.querySelectorAll("#main-nav .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    document.querySelectorAll(".tab-panel").forEach((p) => {
+      const active = p.id === `tab-${tab}`;
+      p.classList.toggle("hidden", !active);
+      p.classList.toggle("active", active);
+    });
+    const meta = TAB_META[tab] || ["HomeOS", ""];
+    $("page-title").textContent = meta[0];
+    $("page-subtitle").textContent = meta[1];
+
+    if (tab === "overview") await renderOverview();
+    if (tab === "projects") await renderProjectsTab();
+    if (tab === "finance") await renderFinance();
+    if (tab === "invest") await renderInvest();
+    if (tab === "disputes") await renderDisputesTab();
+    if (tab === "decisions") await renderDecisionsTab();
+    if (tab === "history") await renderHistoryTab();
+    if (tab === "settings") await renderSettings();
+    if (tab === "diagnostics") await renderDiagnostics();
+  }
+
+  function switchSubtab(group, subtabId) {
+    state.subtabs[group] = subtabId;
+    const box = $(`${group}-subtabs`);
+    box.querySelectorAll(".subtab").forEach((b) => b.classList.toggle("active", b.dataset.subtab === subtabId));
+    box.parentElement.querySelectorAll(".subtab-panel").forEach((p) => {
+      const on = p.id === `subtab-${subtabId}`;
+      p.classList.toggle("hidden", !on);
+      p.classList.toggle("active", on);
+    });
+  }
+
+  /* ---------------- Overview ---------------- */
+  async function renderOverview() {
+    const [ov, cf] = await Promise.all([api("/api/overview"), api("/api/finance/cashflow?months=6")]);
+    const k = ov.kpis;
+    $("overview-kpis").innerHTML = [
+      ["家庭总财富(含资源估值)", `¥${fmtCents(k.total_wealth_cents)}`, "流动净资产 + 实物/保单估值"],
+      ["流动净资产", `¥${fmtCents(k.liquid_net_worth_cents)}`, `现金 ¥${fmtCents(k.cash_assets_cents)} · 负债 ¥${fmtCents(k.liabilities_cents)}`],
+      ["投资总市值", `¥${fmtCents(k.invest_assets_cents)}`, `未实现盈亏 ${k.invest_pnl_cny >= 0 ? "+" : ""}¥${fmtMoney(k.invest_pnl_cny)}`],
+      [`本月结余 (${ov.month})`, `¥${fmtCents(k.month_net_cents)}`, `进行中项目 ${k.active_projects_count || 0} · 争议 ${k.open_disputes_count || 0} · 审计 ${k.history_count || 0} 条`],
+    ]
+      .map(([l, v, s]) => `<div class="kpi-card"><div class="kpi-label">${esc(l)}</div><div class="kpi-val">${esc(v)}</div><div class="kpi-sub">${esc(s)}</div></div>`)
+      .join("");
+
+    renderCashflowSvg($("overview-cashflow-chart"), cf.series || []);
+    renderAllocationSvg($("overview-allocation-chart"), ov.rebalance || []);
+
+    $("overview-decisions").innerHTML = ov.pending_decisions.length
+      ? ov.pending_decisions.map((d) => `<div class="card" style="margin-bottom:8px;padding:10px 12px;"><div style="display:flex;justify-content:space-between;"><strong>${esc(d.title)}</strong><span class="badge warn">评分 ${d.weighted_score}</span></div><div class="muted" style="font-size:12px;">${esc(d.category)} · ¥${fmtCents(d.estimated_cost_cents)}</div></div>`).join("")
+      : `<p class="muted">暂无待决事项。</p>`;
+
+    $("overview-resources").innerHTML = ov.expiring_resources.length
+      ? ov.expiring_resources.map((r) => `<div class="card" style="margin-bottom:8px;padding:10px 12px;"><div style="display:flex;justify-content:space-between;"><strong>${esc(r.name)}</strong><span class="badge ${r.days_until_expiry <= 15 ? "danger" : "warn"}">${r.days_until_expiry} 天后到期</span></div><div class="muted" style="font-size:12px;">${esc(r.resource_type)} · ${esc(r.expires_on)}</div></div>`).join("")
+      : `<p class="muted">60 天内无即将到期资源。</p>`;
+  }
+
+  function renderCashflowSvg(el, series) {
+    if (!series.length) { el.innerHTML = `<span class="muted">暂无流水数据</span>`; return; }
+    const w = 420, h = 190, padL = 12, padB = 26;
+    const maxVal = Math.max(1, ...series.map((s) => Math.max(s.income_cents, s.expense_cents)));
+    const slotW = (w - padL * 2) / series.length, barW = Math.min(18, slotW * 0.34);
+    el.innerHTML = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="190">${series.map((s, i) => {
+      const x0 = padL + i * slotW + slotW * 0.16;
+      const ih = Math.round((s.income_cents / maxVal) * (h - padB - 20));
+      const eh = Math.round((s.expense_cents / maxVal) * (h - padB - 20));
+      return `<rect x="${x0}" y="${h - padB - ih}" width="${barW}" height="${ih}" rx="3" fill="#059669"></rect>
+              <rect x="${x0 + barW + 3}" y="${h - padB - eh}" width="${barW}" height="${eh}" rx="3" fill="#dc2626"></rect>
+              <text x="${x0 + barW}" y="${h - 8}" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.7">${esc(s.month.slice(5))}</text>`;
+    }).join("")}</svg>`;
+  }
+
+  function renderAllocationSvg(el, items) {
+    const active = items.filter((i) => i.current_value_cny > 0);
+    if (!active.length) { el.innerHTML = `<span class="muted">暂无持仓资产</span>`; return; }
+    const colors = { equity: "#0f766e", fund: "#2563eb", bond: "#059669", cash: "#d97706", other: "#7c3aed" };
+    const total = active.reduce((a, b) => a + b.current_value_cny, 0);
+    let offset = 0; const r = 56, c = 2 * Math.PI * r;
+    const segs = active.map((i) => {
+      const dash = (i.current_value_cny / total) * c;
+      const s = `<circle cx="80" cy="85" r="${r}" fill="none" stroke="${colors[i.asset_class] || "#64748b"}" stroke-width="22" stroke-dasharray="${dash} ${c - dash}" stroke-dashoffset="${-offset}" transform="rotate(-90 80 85)"></circle>`;
+      offset += dash;
+      return s;
+    }).join("");
+    const legend = active.map((i) => `<div style="display:flex;align-items:center;gap:6px;font-size:12px;"><span style="width:10px;height:10px;border-radius:3px;background:${colors[i.asset_class] || "#64748b"};"></span><span>${esc(CLASS_LABEL[i.asset_class] || i.asset_class)}</span><strong>${i.actual_pct.toFixed(1)}%</strong></div>`).join("");
+    el.innerHTML = `<div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap;justify-content:center;"><svg viewBox="0 0 160 170" width="150" height="160">${segs}</svg><div class="stack-sm">${legend}</div></div>`;
+  }
+
+  /* ---------------- Finance ---------------- */
+  async function renderFinance() {
+    const accRes = await api("/api/finance/accounts");
+    state.accounts = accRes.items || [];
+    const sel = $("tx-filter-account"), prev = sel.value;
+    sel.innerHTML = `<option value="">全部账户</option>` + state.accounts.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+    sel.value = prev;
+    $("accounts-grid").innerHTML = state.accounts.length
+      ? state.accounts.map((a) => `<div class="card"><div class="card-header"><strong>${esc(a.name)}</strong><span class="badge ${a.is_liability ? "danger" : "ok"}">${esc(ACCOUNT_TYPE_LABEL[a.account_type] || a.account_type)}</span></div><div class="kpi-val ${a.is_liability ? "neg" : ""}">${a.is_liability ? "待还 " : ""}${esc(a.currency)} ${fmtCents(a.balance_cents)}</div><div class="muted" style="font-size:12px;margin:6px 0;">${esc(a.institution || "未填机构")} · ${esc(a.note || "")}</div><div class="btn-group"><button class="btn btn-ghost btn-sm" onclick="window.__homeos.editAccount(${a.id})" type="button">编辑</button><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteAccount(${a.id})" type="button">删除</button></div></div>`).join("")
+      : `<div class="card muted">暂无账户，点击右上角「新增账户」。</div>`;
+    await Promise.all([loadTransactions(), loadBudgets(), loadCashflow()]);
+  }
+
+  async function loadTransactions() {
+    const p = new URLSearchParams();
+    if ($("tx-filter-month").value) p.set("month", $("tx-filter-month").value);
+    if ($("tx-filter-account").value) p.set("account_id", $("tx-filter-account").value);
+    if ($("tx-filter-type").value) p.set("tx_type", $("tx-filter-type").value);
+    if ($("tx-filter-q").value.trim()) p.set("q", $("tx-filter-q").value.trim());
+    const res = await api(`/api/finance/transactions?${p.toString()}`);
+    const tl = { income: "收入", expense: "支出", transfer: "转账" };
+    $("tx-tbody").innerHTML = (res.items || []).length
+      ? res.items.map((t) => `<tr><td>${esc(t.occurred_on)}</td><td><span class="badge">${tl[t.tx_type] || t.tx_type}</span></td><td>${esc(t.category)}</td><td>${t.tx_type === "transfer" ? `${esc(t.account_name)} → ${esc(t.transfer_to_account_name || "")}` : esc(t.account_name)}</td><td>${esc(t.merchant || t.note || "-")}</td><td class="num ${t.tx_type === "income" ? "pos" : t.tx_type === "expense" ? "neg" : ""}">${t.tx_type === "income" ? "+" : t.tx_type === "expense" ? "-" : ""}¥${fmtCents(t.amount_cents)}</td><td><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteTx(${t.id})" type="button">删除</button></td></tr>`).join("")
+      : `<tr><td colspan="7" class="muted">当前条件下暂无流水记录</td></tr>`;
+  }
+
+  async function loadBudgets() {
+    const m = $("budget-month").value || monthStr();
+    const res = await api(`/api/finance/budgets?month=${encodeURIComponent(m)}`);
+    $("budgets-list").innerHTML = (res.items || []).length
+      ? res.items.map((b) => `<div class="card"><div class="card-header"><strong>${esc(b.category)}</strong><span class="badge ${b.over_budget ? "danger" : "ok"}">${b.usage_pct.toFixed(1)}%</span></div><div style="font-size:13px;">已用 ¥${fmtCents(b.spent_cents)} / 限额 ¥${fmtCents(b.limit_cents)}</div><div class="progress-track"><div class="progress-fill ${b.over_budget ? "over" : ""}" style="width:${Math.min(100, b.usage_pct)}%"></div></div><div style="display:flex;justify-content:space-between;"><span class="muted" style="font-size:12px;">剩余 ¥${fmtCents(b.remaining_cents)}</span><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteBudget(${b.id})" type="button">删除</button></div></div>`).join("")
+      : `<div class="card muted">本月尚未设置分类预算。</div>`;
+  }
+
+  async function loadCashflow() {
+    const res = await api("/api/finance/cashflow?months=12");
+    $("cashflow-tbody").innerHTML = (res.series || []).length
+      ? res.series.slice().reverse().map((s) => `<tr><td>${esc(s.month)}</td><td class="num pos">¥${fmtCents(s.income_cents)}</td><td class="num neg">¥${fmtCents(s.expense_cents)}</td><td class="num ${s.net_cents >= 0 ? "pos" : "neg"}">¥${fmtCents(s.net_cents)}</td><td class="num">${s.savings_rate_pct.toFixed(1)}%</td></tr>`).join("")
+      : `<tr><td colspan="5" class="muted">暂无现金流统计</td></tr>`;
+    $("cashflow-active-month").textContent = res.active_month || "";
+    $("cashflow-categories").innerHTML = (res.expense_categories || []).length
+      ? res.expense_categories.map((c) => `<div style="margin-bottom:10px;"><div style="display:flex;justify-content:space-between;font-size:13px;"><span>${esc(c.category)}</span><span>¥${fmtCents(c.amount_cents)} (${c.share_pct.toFixed(1)}%)</span></div><div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, c.share_pct)}%"></div></div></div>`).join("")
+      : `<p class="muted">当月暂无支出分类数据。</p>`;
+  }
+
+  /* ---------------- Invest ---------------- */
+  async function renderInvest() {
+    const [sum, holdRes, tradeRes, targetRes] = await Promise.all([
+      api("/api/invest/summary"), api("/api/invest/holdings"), api("/api/invest/trades"), api("/api/invest/targets"),
+    ]);
+    state.holdings = holdRes.items || [];
+    state.targets = targetRes.items || [];
+    $("invest-kpis").innerHTML = [
+      ["持仓总市值(CNY)", `¥${fmtMoney(sum.total_market_value_cny)}`, `${sum.holdings_count} 只标的`],
+      ["总投入成本", `¥${fmtMoney(sum.total_cost_cny)}`, `累计分红 ¥${fmtMoney(sum.total_dividends_cny)}`],
+      ["未实现盈亏", `${sum.unrealized_pnl_cny >= 0 ? "+" : ""}¥${fmtMoney(sum.unrealized_pnl_cny)}`, `收益率 ${sum.unrealized_pnl_pct.toFixed(2)}%`],
+      ["前五大持仓集中度", `${sum.top5_concentration_pct.toFixed(1)}%`, "分散度参考"],
+    ].map(([l, v, s]) => `<div class="kpi-card"><div class="kpi-label">${esc(l)}</div><div class="kpi-val">${esc(v)}</div><div class="kpi-sub">${esc(s)}</div></div>`).join("");
+
+    $("holdings-tbody").innerHTML = state.holdings.length
+      ? state.holdings.map((h) => `<tr><td><strong>${esc(h.symbol)}</strong> ${esc(h.name)}</td><td><span class="badge">${esc(CLASS_LABEL[h.asset_class] || h.asset_class)}</span></td><td>${esc(h.market)} / ${esc(h.currency)}</td><td class="num">${h.quantity}</td><td class="num">${fmtMoney(h.avg_cost)}</td><td class="num">${fmtMoney(h.current_price)}</td><td class="num">¥${fmtMoney(h.market_value_cny)}</td><td class="num ${h.unrealized_pnl_cny >= 0 ? "pos" : "neg"}">${h.unrealized_pnl_cny >= 0 ? "+" : ""}¥${fmtMoney(h.unrealized_pnl_cny)} (${h.unrealized_pnl_pct.toFixed(1)}%)</td><td><button class="btn btn-ghost btn-sm" onclick="window.__homeos.editHolding(${h.id})" type="button">编辑</button> <button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteHolding(${h.id})" type="button">删除</button></td></tr>`).join("")
+      : `<tr><td colspan="9" class="muted">暂无持仓</td></tr>`;
+
+    const sl = { buy: "买入", sell: "卖出", dividend: "分红" };
+    $("trades-tbody").innerHTML = (tradeRes.items || []).length
+      ? tradeRes.items.map((t) => `<tr><td>${esc(t.traded_on)}</td><td>${esc(t.symbol)} ${esc(t.holding_name)}</td><td><span class="badge">${sl[t.side] || t.side}</span></td><td class="num">${t.quantity}</td><td class="num">${fmtMoney(t.price)}</td><td class="num">${fmtMoney(t.fee)}</td><td class="num">${fmtMoney(t.total_amount)}</td><td>${esc(t.note || "-")}</td><td><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteTrade(${t.id})" type="button">撤销</button></td></tr>`).join("")
+      : `<tr><td colspan="9" class="muted">暂无交易记录</td></tr>`;
+
+    const sm = { ok: `<span class="badge ok">均衡</span>`, over: `<span class="badge danger">超配</span>`, under: `<span class="badge warn">低配</span>` };
+    $("rebalance-tbody").innerHTML = (sum.rebalance || []).map((r) => `<tr><td>${esc(CLASS_LABEL[r.asset_class] || r.asset_class)}</td><td class="num">¥${fmtMoney(r.current_value_cny)}</td><td class="num">${r.actual_pct.toFixed(1)}%</td><td class="num">${r.target_pct.toFixed(1)}%</td><td class="num">${r.diff_pct >= 0 ? "+" : ""}${r.diff_pct.toFixed(1)}%</td><td>${sm[r.status] || r.status}</td><td class="num">${r.suggested_action_cny >= 0 ? `+¥${fmtMoney(r.suggested_action_cny)} (补仓)` : `-¥${fmtMoney(Math.abs(r.suggested_action_cny))} (减仓)`}</td></tr>`).join("");
+
+    $("targets-editor").innerHTML = state.targets.map((t) => `<div class="field-row" data-target-class="${esc(t.asset_class)}"><label>${esc(CLASS_LABEL[t.asset_class] || t.asset_class)}</label><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;"><input class="target-pct-input" type="number" step="0.5" value="${t.target_pct}" /><input class="target-tol-input" type="number" step="0.5" value="${t.tolerance_pct}" /></div></div>`).join("");
+  }
+
+  /* ---------------- Disputes & AI Boundary Ruling ---------------- */
+  async function renderDisputesTab() {
+    const res = await api("/api/disputes");
+    state.disputes = res.items || [];
+    if (!state.disputes.length) {
+      state.activeDisputeId = null;
+      $("dispute-list").innerHTML = `<div class="card muted">暂无争议事项，点击右上角发起。</div>`;
+      $("dispute-detail-pane").innerHTML = `<div class="card muted">发起争议后，双方可各自使用自己的家庭账号提交道理，再由 AI 分五步判断边界并记录进展反思。</div>`;
+      return;
+    }
+    if (!state.activeDisputeId || !state.disputes.some((d) => d.id === state.activeDisputeId)) {
+      state.activeDisputeId = state.disputes[0].id;
+    }
+    const statusMap = { open: ["待裁决", "warn"], ruled: ["已裁决跟踪中", "ok"], resolved: ["已解决归档", "ok"], archived: ["已归档", ""] };
+    $("dispute-list").innerHTML = state.disputes
+      .map((d) => {
+        const [stTxt, stCls] = statusMap[d.status] || [d.status, ""];
+        const ratioTxt = d.latest_ruling ? `${d.latest_ruling.ratio_side_a}% : ${d.latest_ruling.ratio_side_b}%` : "未裁决";
+        return `<button class="dispute-item ${d.id === state.activeDisputeId ? "active" : ""}" onclick="window.__homeos.selectDispute(${d.id})" type="button">
+          <div style="display:flex;justify-content:space-between;gap:6px;margin-bottom:4px;">
+            <strong>${esc(d.title)}</strong>
+            <span class="badge ${stCls}">${stTxt}</span>
+          </div>
+          <div class="muted" style="font-size:12px;">${esc(d.category)} · ${esc(d.side_a_label)}(${d.side_a_count}) vs ${esc(d.side_b_label)}(${d.side_b_count})</div>
+          <div class="muted" style="font-size:11px;margin-top:3px;">裁决比：${ratioTxt} · 反思：${d.reflections_count} 条</div>
+        </button>`;
+      })
+      .join("");
+
+    await loadDisputeDetail(state.activeDisputeId);
+  }
+
+  async function loadDisputeDetail(disputeId) {
+    const res = await api(`/api/disputes/${disputeId}`);
+    state.activeDisputeDetail = res;
+    const d = res.dispute;
+    const args = res.arguments || [];
+    const rulings = res.rulings || [];
+    const reflections = res.reflections || [];
+    if (state.activeRulingIdx >= rulings.length) state.activeRulingIdx = 0;
+
+    const sideAArgs = args.filter((a) => a.party_side === "side_a");
+    const sideBArgs = args.filter((a) => a.party_side === "side_b");
+
+    const renderArgList = (list) =>
+      list.length
+        ? list
+            .map(
+              (a) => `<div class="arg-card">
+                <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;">
+                  <strong>${esc(a.title)}</strong>
+                  <span class="badge">${esc(ARG_TYPE_LABEL[a.arg_type] || a.arg_type)} · 权重${a.weight_claim}</span>
+                </div>
+                <div style="font-size:13px;margin:6px 0;">${esc(a.content)}</div>
+                <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;" class="muted">
+                  <span>提出人：${esc(a.author_name)}</span>
+                  ${
+                    a.can_edit
+                      ? `<div class="btn-group">
+                          <button class="btn btn-ghost btn-sm" onclick="window.__homeos.editArg(${a.id})" type="button">编辑</button>
+                          <button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteArg(${a.id})" type="button">删除</button>
+                        </div>`
+                      : `<span>（对方陈述只读）</span>`
+                  }
+                </div>
+              </div>`
+            )
+            .join("")
+        : `<div class="muted" style="font-size:13px;">暂未提交道理</div>`;
+
+    const currentRuling = rulings[state.activeRulingIdx] || null;
+    const rulingHtml = currentRuling
+      ? renderRulingBlock(currentRuling, d, rulings)
+      : `<div class="muted">双方摆明道理后，点击右上角「发起 AI 五步边界裁决」生成非和稀泥裁决书。</div>`;
+
+    const reflHtml = reflections.length
+      ? reflections
+          .map(
+            (r) => `<div class="arg-card">
+              <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">
+                <div>
+                  <span class="badge ok">${esc(REFL_TYPE_LABEL[r.entry_type] || r.entry_type)}</span>
+                  <strong>${esc(r.author_name)}</strong>
+                  <span class="badge">${esc(SIDE_LABEL[r.party_side] || r.party_side)}</span>
+                </div>
+                <span class="muted" style="font-size:12px;">${esc(r.happened_on)} · 评分 ${r.outcome_rating}/5</span>
+              </div>
+              <div style="font-size:13px;margin:6px 0;">${esc(r.content)}</div>
+              ${
+                r.can_delete
+                  ? `<button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteReflection(${r.id})" type="button">删除</button>`
+                  : ""
+              }
+            </div>`
+          )
+          .join("")
+      : `<div class="muted">尚无事后进展或复盘记录，执行后请及时补充，便于复盘家庭规则是否有效。</div>`;
+
+    $("dispute-detail-pane").innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 style="margin:0;">${esc(d.title)}</h3>
+            <div class="muted" style="font-size:12px;margin-top:3px;">分类：${esc(d.category)} · 当前登录身份：${esc(state.user.display_name)} (${esc(SIDE_LABEL[state.user.party_side] || state.user.party_side)})</div>
+          </div>
+          <div class="btn-group">
+            <button class="btn btn-secondary btn-sm" onclick="window.__homeos.editDispute()" type="button">编辑边界/状态</button>
+            <button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteDispute(${d.id})" type="button">删除</button>
+          </div>
+        </div>
+        <div style="font-size:13px;margin-bottom:6px;"><strong>背景：</strong>${esc(d.summary || "无")}</div>
+        <div class="notice" style="font-size:12px;"><strong>预设家庭边界规则：</strong>${esc(d.boundary_rules || "尚未设定（建议明确事前约定红线，有助于 AI 精准裁判）")}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>双方道理与证据陈列（各账号仅可编辑本人陈述）</h3>
+          <button class="btn btn-primary btn-sm" onclick="window.__homeos.openArgModal(null)" type="button">+ 添加我的道理</button>
+        </div>
+        <div class="two-col-grid" style="margin-bottom:0;">
+          <div>
+            <h4 style="margin:0 0 8px;color:var(--accent);">${esc(d.side_a_label)}（${sideAArgs.length} 条）</h4>
+            ${renderArgList(sideAArgs)}
+          </div>
+          <div>
+            <h4 style="margin:0 0 8px;color:var(--gold);">${esc(d.side_b_label)}（${sideBArgs.length} 条）</h4>
+            ${renderArgList(sideBArgs)}
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>AI 五步边界裁决（拒绝 50/50 和稀泥）</h3>
+          <div class="btn-group">
+            <select id="ai-engine-select" style="width:auto;">
+              <option value="auto">智能引擎（已配AI优先）</option>
+              <option value="llm">仅用外部大模型 AI</option>
+              <option value="rules">内置五步边界规则引擎</option>
+            </select>
+            <button class="btn btn-primary btn-sm" onclick="window.__homeos.runAdjudicate()" type="button">发起 AI 分步裁决</button>
+          </div>
+        </div>
+        ${rulingHtml}
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>事后进展追踪与复盘反思</h3>
+          <button class="btn btn-secondary btn-sm" onclick="window.__homeos.openReflectionModal()" type="button">+ 补充进展 / 反思</button>
+        </div>
+        ${reflHtml}
+      </div>
+    `;
+  }
+
+  function renderRulingBlock(r, d, allRulings) {
+    const verdictBadge = {
+      accepted: `<span class="badge ok">采信</span>`,
+      partial: `<span class="badge warn">部分采信</span>`,
+      rejected: `<span class="badge danger">驳回</span>`,
+    };
+    const checkBadge = {
+      compliant: `<span class="badge ok">合规</span>`,
+      tense: `<span class="badge warn">紧绷/待补</span>`,
+      breached: `<span class="badge danger">越界/失衡</span>`,
+    };
+    const roundTabs = allRulings.length > 1
+      ? `<div class="btn-group" style="margin-bottom:10px;">${allRulings
+          .map((item, idx) => `<button type="button" class="btn btn-sm ${idx === state.activeRulingIdx ? "btn-primary" : "btn-ghost"}" onclick="window.__homeos.selectRulingRound(${idx})">第 ${item.round_no} 轮 (${item.engine})</button>`)
+          .join("")}</div>`
+      : "";
+
+    const winnerLabel = r.primary_supported_side === "side_a" ? d.side_a_label : d.side_b_label;
+    return `
+      ${roundTabs}
+      <div class="muted" style="font-size:12px;margin-bottom:8px;">第 ${r.round_no} 轮裁决 · 引擎：${esc(r.engine)} (${esc(r.model_name)}) · 生成于 ${esc(r.created_at.slice(0, 19).replace("T", " "))}</div>
+
+      <div class="step-box">
+        <div class="step-title">第 1 步 · 事实与情绪剥离</div>
+        <div style="font-size:12px;"><strong>核心分歧：</strong>${esc(r.step1_facts_emotions.core_conflict)}</div>
+        <div style="font-size:12px;margin-top:4px;"><strong>${esc(d.side_a_label)}客观要素：</strong>${esc((r.step1_facts_emotions.side_a_facts || []).join("；") || "无")}</div>
+        <div style="font-size:12px;margin-top:2px;"><strong>${esc(d.side_b_label)}客观要素：</strong>${esc((r.step1_facts_emotions.side_b_facts || []).join("；") || "无")}</div>
+        <div style="font-size:12px;margin-top:2px;color:var(--gold);"><strong>情绪表达/待举证：</strong>${esc((r.step1_facts_emotions.emotional_or_unverified || []).join("；") || "无")}</div>
+      </div>
+
+      <div class="step-box">
+        <div class="step-title">第 2 步 · 边界规则逐项核验</div>
+        ${(r.step2_boundary_checks || []).map((c) => `<div style="font-size:12px;margin-bottom:4px;">${checkBadge[c.status] || c.status} <strong>${esc(c.dimension)}</strong>（涉及：${esc(c.side_affected)}）— ${esc(c.detail)}</div>`).join("")}
+      </div>
+
+      <div class="step-box">
+        <div class="step-title">第 3 步 · 逐条道理采信与驳回判定</div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>归属</th><th>论点</th><th>判定</th><th>裁定理由</th></tr></thead>
+            <tbody>
+              ${(r.step3_point_rulings || []).map((p) => `<tr><td>${esc(p.party_side === "side_a" ? d.side_a_label : d.side_b_label)}</td><td>${esc(p.title)}</td><td>${verdictBadge[p.verdict] || p.verdict}</td><td style="white-space:normal;">${esc(p.reason)}</td></tr>`).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="step-box" style="border-color:var(--accent);">
+        <div class="step-title">第 4 步 · 明确是非比例与最终裁决（主支持：${esc(winnerLabel)}）</div>
+        <div class="ratio-bar">
+          <div class="ratio-a" style="width:${r.ratio_side_a}%">${esc(d.side_a_label)} ${r.ratio_side_a}%</div>
+          <div class="ratio-b" style="width:${r.ratio_side_b}%">${esc(d.side_b_label)} ${r.ratio_side_b}%</div>
+        </div>
+        <div style="font-size:13px;font-weight:600;margin-bottom:4px;">${esc(r.decisive_verdict)}</div>
+        <div class="muted" style="font-size:12px;"><strong>反和稀泥说明：</strong>${esc(r.anti_fence_sitting_note)}</div>
+      </div>
+
+      <div class="step-box">
+        <div class="step-title">第 5 步 · 双方可执行动作与复盘日（${esc(r.review_date)}）</div>
+        <div class="two-col-grid" style="margin-bottom:6px;">
+          <div style="font-size:12px;"><strong>${esc(d.side_a_label)}行动：</strong><ul>${(r.action_items.side_a_actions || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
+          <div style="font-size:12px;"><strong>${esc(d.side_b_label)}行动：</strong><ul>${(r.action_items.side_b_actions || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
+        </div>
+        <div style="font-size:12px;"><strong>长期规则沉淀建议：</strong>${esc(r.action_items.shared_rule_update)}</div>
+      </div>
+    `;
+  }
+
+  /* ---------------- Family Projects & Immutable History ---------------- */
+  const PROJ_STATUS_LABEL = {
+    planning: ["规划中", ""],
+    in_progress: ["推进中", "warn"],
+    paused: ["暂停", "danger"],
+    completed: ["已完成", "ok"],
+    archived: ["已归档", ""],
+  };
+  const UPD_TYPE_LABEL = { progress: "常规进展", milestone: "重要里程碑", blocker: "阻碍/风险", note: "备忘补充" };
+
+  async function renderProjectsTab() {
+    const res = await api("/api/projects");
+    state.projects = res.items || [];
+    if (!state.projects.length) {
+      state.activeProjectId = null;
+      $("project-list").innerHTML = `<div class="card muted">暂无家庭项目，点击右上角「新建家庭项目」。</div>`;
+      $("project-detail-pane").innerHTML = `<div class="card muted">创建家庭项目后，可随时追加进展、修改本人提交内容，同时完整保留不可篡改历史。</div>`;
+      return;
+    }
+    if (!state.activeProjectId || !state.projects.some((p) => p.id === state.activeProjectId)) {
+      state.activeProjectId = state.projects[0].id;
+    }
+    $("project-list").innerHTML = state.projects
+      .map((p) => {
+        const [stTxt, stCls] = PROJ_STATUS_LABEL[p.status] || [p.status, ""];
+        return `<button class="dispute-item ${p.id === state.activeProjectId ? "active" : ""}" onclick="window.__homeos.selectProject(${p.id})" type="button">
+          <div style="display:flex;justify-content:space-between;gap:6px;margin-bottom:4px;">
+            <strong>${esc(p.title)}</strong>
+            <span class="badge ${stCls}">${stTxt}</span>
+          </div>
+          <div class="progress-track" style="margin:6px 0;"><div class="progress-fill" style="width:${Math.min(100, p.progress_pct)}%"></div></div>
+          <div class="muted" style="font-size:11px;">${esc(p.category)} · 进度 ${p.progress_pct}% · 进展 ${p.updates_count} 条</div>
+        </button>`;
+      })
+      .join("");
+    await loadProjectDetail(state.activeProjectId);
+  }
+
+  async function loadProjectDetail(projectId) {
+    const res = await api(`/api/projects/${projectId}`);
+    state.activeProjectDetail = res;
+    const p = res.project;
+    const updates = res.updates || [];
+    const history = res.history || [];
+    const [stTxt, stCls] = PROJ_STATUS_LABEL[p.status] || [p.status, ""];
+
+    const updHtml = updates.length
+      ? updates
+          .map(
+            (u) => `<div class="arg-card">
+              <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;">
+                <div>
+                  <span class="badge ok">${esc(UPD_TYPE_LABEL[u.update_type] || u.update_type)}</span>
+                  <strong>${esc(u.title)}</strong>
+                  <span class="badge">v${u.revision_no}</span>
+                </div>
+                <span class="badge">${u.progress_pct_snapshot}%</span>
+              </div>
+              <div style="font-size:13px;margin:6px 0;">${esc(u.content)}</div>
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;" class="muted">
+                <span>${esc(u.author_name)} (${esc(SIDE_LABEL[u.party_side] || u.party_side)}) · 更新于 ${esc(u.updated_at.slice(0, 19).replace("T", " "))}</span>
+                ${u.can_edit ? `<button class="btn btn-ghost btn-sm" onclick="window.__homeos.openProjectUpdateModal(${u.id})" type="button">修改提交内容</button>` : `<span>（他人提交只读）</span>`}
+              </div>
+            </div>`
+          )
+          .join("")
+      : `<div class="muted">暂无进展记录，点击「追加进展」开始追踪。</div>`;
+
+    const histHtml = history.length
+      ? history
+          .map(
+            (h) => `<div class="step-box" style="margin-bottom:6px;">
+              <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;">
+                <div><span class="badge">${esc(h.action)}</span> <strong>${esc(h.summary)}</strong></div>
+                <span class="muted">${esc(h.created_at.slice(0, 19).replace("T", " "))}</span>
+              </div>
+              <div class="muted" style="font-size:11px;margin-top:3px;">操作人：${esc(h.actor_name)} · Hash: <code>${esc(h.entry_hash.slice(0, 16))}...</code></div>
+              ${h.before_json ? `<div style="font-size:11px;margin-top:4px;color:var(--gold);"><strong>改前：</strong><code>${esc(h.before_json)}</code></div>` : ""}
+              ${h.after_json ? `<div style="font-size:11px;margin-top:2px;color:var(--green);"><strong>改后：</strong><code>${esc(h.after_json)}</code></div>` : ""}
+            </div>`
+          )
+          .join("")
+      : `<div class="muted">暂无历史记录</div>`;
+
+    $("project-detail-pane").innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 style="margin:0;">${esc(p.title)}</h3>
+            <div class="muted" style="font-size:12px;margin-top:3px;">${esc(p.category)} · 负责人：${esc(p.owner_name)} · 目标日：${esc(p.target_date || "未设")}</div>
+          </div>
+          <div class="btn-group">
+            <span class="badge ${stCls}">${stTxt} (${p.progress_pct}%)</span>
+            <button class="btn btn-secondary btn-sm" onclick="window.__homeos.openProjectModal(true)" type="button">编辑项目内容</button>
+          </div>
+        </div>
+        <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, p.progress_pct)}%"></div></div>
+        <div style="font-size:13px;margin-top:6px;">${esc(p.description || "暂无详细说明")}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>项目进展与提交内容（本人条目可修订）</h3>
+          <button class="btn btn-primary btn-sm" onclick="window.__homeos.openProjectUpdateModal(null)" type="button">+ 追加进展</button>
+        </div>
+        ${updHtml}
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>本项目不可篡改历史记录（只读防删除防篡改）</h3>
+          <span class="badge ok">SQLite 触发器 + SHA-256 链保护</span>
+        </div>
+        ${histHtml}
+      </div>
+    `;
+  }
+
+  function openProjectModal(isEdit = false) {
+    const existing = isEdit ? state.activeProjectDetail?.project : null;
+    openModal(existing ? "修改项目内容与进度" : "新建家庭项目",
+      `<div class="field-row"><label>项目名称</label><input id="m-pj-title" required value="${esc(existing?.title || "")}" placeholder="如：客厅儿童学习角改造" /></div>
+       <div class="field-row"><label>类别</label><input id="m-pj-cat" required value="${esc(existing?.category || "居家建设")}" /></div>
+       <div class="field-row"><label>状态</label><select id="m-pj-st">${Object.entries(PROJ_STATUS_LABEL).map(([k, [v]]) => `<option value="${k}" ${existing?.status === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>当前进度(%)</label><input id="m-pj-pct" type="number" min="0" max="100" required value="${existing?.progress_pct ?? 0}" /></div>
+       <div class="field-row"><label>负责人</label><input id="m-pj-owner" value="${esc(existing?.owner_name || state.user.display_name)}" /></div>
+       <div class="field-row"><label>目标日期</label><input id="m-pj-date" type="date" value="${esc(existing?.target_date || "")}" /></div>
+       <div class="field-row"><label>项目说明</label><textarea id="m-pj-desc" rows="3">${esc(existing?.description || "")}</textarea></div>`,
+      async () => {
+        const p = {
+          title: $("m-pj-title").value.trim(),
+          category: $("m-pj-cat").value.trim(),
+          status: $("m-pj-st").value,
+          progress_pct: Number($("m-pj-pct").value || 0),
+          owner_name: $("m-pj-owner").value.trim(),
+          target_date: $("m-pj-date").value,
+          description: $("m-pj-desc").value.trim(),
+        };
+        if (existing) {
+          await api(`/api/projects/${existing.id}`, { method: "PUT", body: JSON.stringify(p) });
+          showToast("项目已更新并记入不可篡改历史");
+        } else {
+          const r = await api("/api/projects", { method: "POST", body: JSON.stringify(p) });
+          state.activeProjectId = r.id;
+          showToast("家庭项目已创建");
+        }
+        await renderProjectsTab();
+      });
+  }
+
+  function openProjectUpdateModal(updId = null) {
+    const existing = updId ? (state.activeProjectDetail?.updates || []).find((u) => u.id === updId) : null;
+    const curPct = state.activeProjectDetail?.project?.progress_pct ?? 0;
+    openModal(existing ? "修改已提交进展（原版永久留痕）" : "追加项目进展",
+      `<div class="field-row"><label>进展类型</label><select id="m-pu-type">${Object.entries(UPD_TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${existing?.update_type === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>更新后进度(%)</label><input id="m-pu-pct" type="number" min="0" max="100" required value="${existing ? existing.progress_pct_snapshot : curPct}" /></div>
+       <div class="field-row"><label>进展标题</label><input id="m-pu-title" required value="${esc(existing?.title || "")}" placeholder="一句话概括本阶段进展" /></div>
+       <div class="field-row"><label>详细说明</label><textarea id="m-pu-content" rows="4" required placeholder="记录完成情况、金额花费或下一步安排">${esc(existing?.content || "")}</textarea></div>`,
+      async () => {
+        const p = {
+          update_type: $("m-pu-type").value,
+          progress_pct_snapshot: Number($("m-pu-pct").value || 0),
+          title: $("m-pu-title").value.trim(),
+          content: $("m-pu-content").value.trim(),
+        };
+        if (existing) {
+          await api(`/api/projects/${state.activeProjectId}/updates/${existing.id}`, { method: "PUT", body: JSON.stringify(p) });
+          showToast("进展内容已修改，改前快照已永久保留");
+        } else {
+          await api(`/api/projects/${state.activeProjectId}/updates`, { method: "POST", body: JSON.stringify(p) });
+          showToast("已追加项目进展");
+        }
+        await renderProjectsTab();
+      });
+  }
+
+  async function renderHistoryTab() {
+    const p = new URLSearchParams();
+    if ($("hist-filter-type").value) p.set("entity_type", $("hist-filter-type").value);
+    if ($("hist-filter-q").value.trim()) p.set("q", $("hist-filter-q").value.trim());
+    const res = await api(`/api/history?${p.toString()}`);
+    const items = res.items || [];
+    $("history-list").innerHTML = items.length
+      ? items
+          .map(
+            (h) => `<div class="card">
+              <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <div>
+                  <span class="badge">${esc(h.entity_type)} #${h.entity_id}</span>
+                  <span class="badge ok">${esc(h.action)}</span>
+                  <strong>${esc(h.summary)}</strong>
+                </div>
+                <span class="muted" style="font-size:12px;">${esc(h.created_at.slice(0, 19).replace("T", " "))}</span>
+              </div>
+              <div class="muted" style="font-size:11px;margin-top:6px;">
+                操作人：${esc(h.actor_name)} (${esc(SIDE_LABEL[h.actor_side] || h.actor_side)}) · Prev: <code>${esc(h.prev_hash.slice(0, 12))}</code> → Hash: <code>${esc(h.entry_hash.slice(0, 16))}</code>
+              </div>
+              ${h.before_json ? `<div style="font-size:11px;margin-top:6px;color:var(--gold);"><strong>变更前：</strong><code>${esc(h.before_json)}</code></div>` : ""}
+              ${h.after_json ? `<div style="font-size:11px;margin-top:2px;color:var(--green);"><strong>变更后：</strong><code>${esc(h.after_json)}</code></div>` : ""}
+            </div>`
+          )
+          .join("")
+      : `<div class="card muted">暂无不可篡改历史记录。</div>`;
+  }
+
+  /* ---------------- Decisions & Resources ---------------- */
+  async function renderDecisionsTab() {
+    const [dRes, rRes] = await Promise.all([api("/api/decisions"), api("/api/resources")]);
+    state.decisions = dRes.items || [];
+    state.resources = rRes.items || [];
+    const stLabel = { pending: "待决策", approved: "已通过", rejected: "已否决", archived: "已归档" };
+    const stCls = { pending: "warn", approved: "ok", rejected: "danger", archived: "" };
+    $("decisions-grid").innerHTML = state.decisions.length
+      ? state.decisions.map((d) => `<div class="card"><div class="card-header"><strong>${esc(d.title)}</strong><span class="badge ${stCls[d.status] || ""}">${stLabel[d.status] || d.status}</span></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;"><span class="badge">加权分 ${d.weighted_score}</span><span class="badge">${esc(d.category)}</span><span class="badge">预算 ¥${fmtCents(d.estimated_cost_cents)}</span></div><div class="muted" style="font-size:12px;">影响 ${d.score_impact}/10 · 风险 ${d.score_risk}/10 · 紧迫 ${d.score_urgency}/10</div><div style="font-size:12px;margin-top:6px;"><strong>利：</strong>${esc(d.pros || "-")}</div><div style="font-size:12px;"><strong>弊：</strong>${esc(d.cons || "-")}</div><div style="font-size:12px;margin-bottom:10px;"><strong>结论：</strong>${esc(d.conclusion || "-")}</div><div class="btn-group"><button class="btn btn-ghost btn-sm" onclick="window.__homeos.editDecision(${d.id})" type="button">编辑</button><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteDecision(${d.id})" type="button">删除</button></div></div>`).join("")
+      : `<div class="card muted">暂无家庭决策事项</div>`;
+
+    $("resources-tbody").innerHTML = state.resources.length
+      ? state.resources.map((r) => `<tr><td><strong>${esc(r.name)}</strong></td><td>${esc(r.resource_type)}</td><td>${esc(r.owner_label)}</td><td class="num">¥${fmtCents(r.valuation_cents)}</td><td class="num">¥${fmtCents(r.renewal_cost_cents)}</td><td>${r.expires_on ? (r.expiring_soon ? `<span class="badge ${r.days_until_expiry <= 15 ? "danger" : "warn"}">${esc(r.expires_on)} (${r.days_until_expiry}天)</span>` : esc(r.expires_on)) : "-"}</td><td>${esc(r.location_hint || r.note || "-")}</td><td><button class="btn btn-ghost btn-sm" onclick="window.__homeos.editResource(${r.id})" type="button">编辑</button> <button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteResource(${r.id})" type="button">删除</button></td></tr>`).join("")
+      : `<tr><td colspan="8" class="muted">暂无家庭资源登记</td></tr>`;
+  }
+
+  /* ---------------- Settings & Family Members & Diagnostics ---------------- */
+  async function renderSettings() {
+    const [res, fam] = await Promise.all([api("/api/settings"), api("/api/family/members")]);
+    state.settings = res.settings || {};
+    $("set-family-name").value = state.settings.family_name || "家庭财富与决策中心";
+    $("set-usd-cny").value = state.settings.fx_usd_cny || "7.20";
+    $("set-hkd-cny").value = state.settings.fx_hkd_cny || "0.92";
+    $("set-ai-url").value = state.settings.ai_base_url || "";
+    $("set-ai-key").value = "";
+    $("set-ai-model").value = state.settings.ai_model || "gpt-4o-mini";
+    $("ai-key-status-badge").textContent = res.ai_api_key_configured ? "已配置密钥" : "未配置Key(用规则引擎)";
+    $("ai-key-status-badge").className = `badge ${res.ai_api_key_configured ? "ok" : ""}`;
+    $("active-origin-text").textContent = window.location.origin;
+
+    $("family-invite-badge").textContent = fam.invite_code ? `邀请码：${fam.invite_code}` : "普通成员";
+    const rows = (fam.members || [])
+      .map(
+        (m) => `<tr><td>${esc(m.display_name)}</td><td><code>${esc(m.username)}</code></td><td><span class="badge">${esc(SIDE_LABEL[m.party_side] || m.party_side)}</span></td><td>${m.is_admin ? "管理员" : "成员"}</td></tr>`
+      )
+      .join("");
+    const adminTools = state.user.is_admin
+      ? `<div class="btn-group">
+          <button class="btn btn-primary btn-sm" onclick="window.__homeos.openCreateMemberModal()" type="button">+ 直接为伴侣开独立账号</button>
+          <button class="btn btn-secondary btn-sm" onclick="window.__homeos.rotateInviteCode()" type="button">刷新邀请码</button>
+        </div>`
+      : `<div class="muted" style="font-size:12px;">当前家庭共 ${(fam.members || []).length} 个独立账号共享同一账本与争议库。</div>`;
+    $("family-members-box").innerHTML = `
+      <div class="table-wrap"><table class="data-table"><thead><tr><th>称呼</th><th>账号名</th><th>争议方</th><th>角色</th></tr></thead><tbody>${rows}</tbody></table></div>
+      ${adminTools}
+    `;
+  }
+
+  async function renderDiagnostics() {
+    const [ver, health, status, logs] = await Promise.all([api("/api/version"), api("/healthz"), api("/api/status"), api("/api/logs")]);
+    $("diag-status-pre").textContent = JSON.stringify({ healthz: health, version: ver, status }, null, 2);
+    $("diag-logs-pre").textContent = (logs.logs || []).join("\n") || "(暂无日志)";
+  }
+
+  /* ---------------- Modals ---------------- */
+  function openModal(title, html, onSubmit) {
+    $("modal-title").textContent = title;
+    $("modal-body").innerHTML = html;
+    $("modal-error").classList.add("hidden");
+    $("modal-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      $("modal-error").classList.add("hidden");
+      try {
+        await onSubmit();
+        $("modal-dialog").close();
+      } catch (err) {
+        $("modal-error").textContent = err.message;
+        $("modal-error").classList.remove("hidden");
+      }
+    };
+    $("modal-dialog").showModal();
+  }
+
+  function openAccountModal(existing = null) {
+    openModal(existing ? "编辑账户" : "新增账户",
+      `<div class="field-row"><label>账户名称</label><input id="m-acc-name" required value="${esc(existing?.name || "")}" /></div>
+       <div class="field-row"><label>账户类型</label><select id="m-acc-type">${Object.entries(ACCOUNT_TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${existing?.account_type === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>币种</label><select id="m-acc-cur">${["CNY","USD","HKD"].map((c) => `<option value="${c}" ${existing?.currency === c ? "selected" : ""}>${c}</option>`).join("")}</select></div>
+       <div class="field-row"><label>当前金额(元)</label><input id="m-acc-bal" type="number" step="0.01" required value="${existing ? (existing.balance_cents / 100).toFixed(2) : "0.00"}" /></div>
+       <div class="field-row"><label>机构</label><input id="m-acc-inst" value="${esc(existing?.institution || "")}" /></div>
+       <div class="field-row"><label>备注</label><input id="m-acc-note" value="${esc(existing?.note || "")}" /></div>`,
+      async () => {
+        const p = { name: $("m-acc-name").value.trim(), account_type: $("m-acc-type").value, currency: $("m-acc-cur").value, balance_cents: Math.round(Number($("m-acc-bal").value || 0) * 100), institution: $("m-acc-inst").value.trim(), note: $("m-acc-note").value.trim() };
+        await api(existing ? `/api/finance/accounts/${existing.id}` : "/api/finance/accounts", { method: existing ? "PUT" : "POST", body: JSON.stringify(p) });
+        showToast("账户已保存");
+        await renderFinance();
+      });
+  }
+
+  function openTxModal() {
+    if (!state.accounts.length) { showToast("请先创建资金账户", true); return; }
+    const accOpts = state.accounts.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+    openModal("记一笔收支 / 转账",
+      `<div class="field-row"><label>交易类型</label><select id="m-tx-type"><option value="expense">支出</option><option value="income">收入</option><option value="transfer">转账</option></select></div>
+       <div class="field-row"><label>资金账户</label><select id="m-tx-acc">${accOpts}</select></div>
+       <div class="field-row hidden" id="m-tx-to-row"><label>转入账户</label><select id="m-tx-to">${accOpts}</select></div>
+       <div class="field-row"><label>分类</label><input id="m-tx-cat" required value="餐饮买菜" /></div>
+       <div class="field-row"><label>金额(元)</label><input id="m-tx-amt" type="number" step="0.01" min="0.01" required /></div>
+       <div class="field-row"><label>日期</label><input id="m-tx-date" type="date" required value="${todayStr()}" /></div>
+       <div class="field-row"><label>商户</label><input id="m-tx-merch" /></div>
+       <div class="field-row"><label>备注</label><input id="m-tx-note" /></div>`,
+      async () => {
+        const type = $("m-tx-type").value;
+        await api("/api/finance/transactions", { method: "POST", body: JSON.stringify({ account_id: Number($("m-tx-acc").value), transfer_to_account_id: type === "transfer" ? Number($("m-tx-to").value) : null, tx_type: type, category: $("m-tx-cat").value.trim(), amount_cents: Math.round(Number($("m-tx-amt").value || 0) * 100), occurred_on: $("m-tx-date").value, merchant: $("m-tx-merch").value.trim(), note: $("m-tx-note").value.trim() }) });
+        showToast("流水已入账");
+        await renderFinance();
+      });
+    $("m-tx-type").onchange = () => $("m-tx-to-row").classList.toggle("hidden", $("m-tx-type").value !== "transfer");
+  }
+
+  function openBudgetModal() {
+    openModal("设置月度分类预算",
+      `<div class="field-row"><label>月份</label><input id="m-bg-m" type="month" required value="${$("budget-month").value || monthStr()}" /></div>
+       <div class="field-row"><label>支出分类</label><input id="m-bg-c" required /></div>
+       <div class="field-row"><label>限额(元)</label><input id="m-bg-l" type="number" min="1" required value="3000" /></div>`,
+      async () => {
+        await api("/api/finance/budgets", { method: "POST", body: JSON.stringify({ month: $("m-bg-m").value, category: $("m-bg-c").value.trim(), limit_cents: Math.round(Number($("m-bg-l").value) * 100), note: "" }) });
+        showToast("预算已保存");
+        await loadBudgets();
+      });
+  }
+
+  function openHoldingModal(existing = null) {
+    openModal(existing ? "编辑持仓" : "新增持仓",
+      `<div class="field-row"><label>代码</label><input id="m-h-sym" required value="${esc(existing?.symbol || "")}" /></div>
+       <div class="field-row"><label>名称</label><input id="m-h-name" required value="${esc(existing?.name || "")}" /></div>
+       <div class="field-row"><label>大类</label><select id="m-h-cls">${Object.entries(CLASS_LABEL).map(([k, v]) => `<option value="${k}" ${existing?.asset_class === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>市场</label><input id="m-h-mkt" value="${esc(existing?.market || "A-SHARE")}" /></div>
+       <div class="field-row"><label>币种</label><select id="m-h-cur">${["CNY","USD","HKD"].map((c) => `<option value="${c}" ${existing?.currency === c ? "selected" : ""}>${c}</option>`).join("")}</select></div>
+       <div class="field-row"><label>数量</label><input id="m-h-qty" type="number" step="0.0001" required value="${existing?.quantity ?? 0}" /></div>
+       <div class="field-row"><label>均价</label><input id="m-h-avg" type="number" step="0.0001" required value="${existing?.avg_cost ?? 0}" /></div>
+       <div class="field-row"><label>现价</label><input id="m-h-curp" type="number" step="0.0001" required value="${existing?.current_price ?? 0}" /></div>`,
+      async () => {
+        const p = { symbol: $("m-h-sym").value.trim(), name: $("m-h-name").value.trim(), asset_class: $("m-h-cls").value, market: $("m-h-mkt").value.trim(), currency: $("m-h-cur").value, quantity: Number($("m-h-qty").value), avg_cost: Number($("m-h-avg").value), current_price: Number($("m-h-curp").value), note: "" };
+        await api(existing ? `/api/invest/holdings/${existing.id}` : "/api/invest/holdings", { method: existing ? "PUT" : "POST", body: JSON.stringify(p) });
+        showToast("持仓已保存");
+        await renderInvest();
+      });
+  }
+
+  function openTradeModal() {
+    if (!state.holdings.length) { showToast("请先添加持仓标的", true); return; }
+    const opts = state.holdings.map((h) => `<option value="${h.id}">${esc(h.symbol)} ${esc(h.name)}</option>`).join("");
+    openModal("记录交易 / 分红",
+      `<div class="field-row"><label>标的</label><select id="m-tr-h">${opts}</select></div>
+       <div class="field-row"><label>方向</label><select id="m-tr-side"><option value="buy">买入</option><option value="sell">卖出</option><option value="dividend">分红</option></select></div>
+       <div class="field-row"><label>数量</label><input id="m-tr-qty" type="number" step="0.0001" required value="100" /></div>
+       <div class="field-row"><label>价格</label><input id="m-tr-price" type="number" step="0.0001" required /></div>
+       <div class="field-row"><label>手续费</label><input id="m-tr-fee" type="number" step="0.01" value="0" /></div>
+       <div class="field-row"><label>日期</label><input id="m-tr-date" type="date" required value="${todayStr()}" /></div>`,
+      async () => {
+        await api("/api/invest/trades", { method: "POST", body: JSON.stringify({ holding_id: Number($("m-tr-h").value), side: $("m-tr-side").value, quantity: Number($("m-tr-qty").value), price: Number($("m-tr-price").value), fee: Number($("m-tr-fee").value), traded_on: $("m-tr-date").value, note: "" }) });
+        showToast("交易已记录");
+        await renderInvest();
+      });
+  }
+
+  function openDisputeModal(existing = null) {
+    openModal(existing ? "编辑争议与边界规则" : "发起新争议事项",
+      `<div class="field-row"><label>争议主题</label><input id="m-dp-title" required value="${esc(existing?.title || "")}" placeholder="如：是否给老人置换大房子 / 家务分工冲突" /></div>
+       <div class="field-row"><label>分类</label><input id="m-dp-cat" required value="${esc(existing?.category || "财务规则")}" /></div>
+       <div class="field-row"><label>状态</label><select id="m-dp-status">${[["open","待裁决"],["ruled","已裁决跟踪"],["resolved","已解决"],["archived","已归档"]].map(([k,v]) => `<option value="${k}" ${existing?.status === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>甲方称呼</label><input id="m-dp-sa" required value="${esc(existing?.side_a_label || "甲方")}" /></div>
+       <div class="field-row"><label>乙方称呼</label><input id="m-dp-sb" required value="${esc(existing?.side_b_label || "乙方")}" /></div>
+       <div class="field-row"><label>争议背景</label><textarea id="m-dp-sum" rows="3" placeholder="客观交代发生了什么">${esc(existing?.summary || "")}</textarea></div>
+       <div class="field-row"><label>预设边界规则</label><textarea id="m-dp-rules" rows="3" placeholder="双方此前达成的约定、金额红线、禁止事项等">${esc(existing?.boundary_rules || "")}</textarea></div>`,
+      async () => {
+        const p = {
+          title: $("m-dp-title").value.trim(),
+          category: $("m-dp-cat").value.trim(),
+          status: $("m-dp-status").value,
+          side_a_label: $("m-dp-sa").value.trim(),
+          side_b_label: $("m-dp-sb").value.trim(),
+          summary: $("m-dp-sum").value.trim(),
+          boundary_rules: $("m-dp-rules").value.trim(),
+        };
+        if (existing) {
+          await api(`/api/disputes/${existing.id}`, { method: "PUT", body: JSON.stringify(p) });
+          showToast("争议信息已更新");
+        } else {
+          const r = await api("/api/disputes", { method: "POST", body: JSON.stringify(p) });
+          state.activeDisputeId = r.id;
+          showToast("争议已建立，请双方用各自账号提交道理");
+        }
+        await renderDisputesTab();
+      });
+  }
+
+  function openArgModal(existing = null) {
+    const canChooseSide = state.user.party_side === "member" && !existing;
+    const fixedSideTxt = SIDE_LABEL[state.user.party_side] || state.user.party_side;
+    openModal(existing ? "修改我的道理" : "提交我的道理与证据",
+      `${canChooseSide
+        ? `<div class="field-row"><label>所属方</label><select id="m-arg-side"><option value="side_a">甲方</option><option value="side_b">乙方</option></select></div>`
+        : `<div class="notice" style="font-size:12px;">当前账号 <strong>${esc(state.user.display_name)}</strong> 自动归属为【${esc(fixedSideTxt)}】，不可代对方发言。</div>`}
+       <div class="field-row"><label>道理类型</label><select id="m-arg-type">${Object.entries(ARG_TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${existing?.arg_type === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>论点标题</label><input id="m-arg-title" required value="${esc(existing?.title || "")}" placeholder="一句话概括核心依据" /></div>
+       <div class="field-row"><label>具体依据</label><textarea id="m-arg-content" rows="4" required placeholder="尽量提供时间、金额、事前约定或客观后果">${esc(existing?.content || "")}</textarea></div>
+       <div class="field-row"><label>自评重要度</label><input id="m-arg-weight" type="number" min="1" max="5" value="${existing?.weight_claim ?? 4}" /></div>`,
+      async () => {
+        const p = {
+          party_side: canChooseSide ? $("m-arg-side").value : null,
+          arg_type: $("m-arg-type").value,
+          title: $("m-arg-title").value.trim(),
+          content: $("m-arg-content").value.trim(),
+          weight_claim: Number($("m-arg-weight").value || 3),
+        };
+        if (existing) {
+          await api(`/api/disputes/${state.activeDisputeId}/arguments/${existing.id}`, { method: "PUT", body: JSON.stringify(p) });
+          showToast("道理已更新");
+        } else {
+          await api(`/api/disputes/${state.activeDisputeId}/arguments`, { method: "POST", body: JSON.stringify(p) });
+          showToast("道理已提交");
+        }
+        await renderDisputesTab();
+      });
+  }
+
+  function openReflectionModal() {
+    openModal("补充事后进展与反思",
+      `<div class="field-row"><label>记录类型</label><select id="m-rf-type">${Object.entries(REFL_TYPE_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>发生日期</label><input id="m-rf-date" type="date" required value="${todayStr()}" /></div>
+       <div class="field-row"><label>结果评分(1-5)</label><input id="m-rf-rate" type="number" min="1" max="5" required value="4" /></div>
+       <div class="field-row"><label>进展与反思</label><textarea id="m-rf-content" rows="5" required placeholder="记录裁决后的执行情况、情绪变化、对方配合度及未来改进办法"></textarea></div>`,
+      async () => {
+        await api(`/api/disputes/${state.activeDisputeId}/reflections`, {
+          method: "POST",
+          body: JSON.stringify({
+            entry_type: $("m-rf-type").value,
+            happened_on: $("m-rf-date").value,
+            outcome_rating: Number($("m-rf-rate").value || 3),
+            content: $("m-rf-content").value.trim(),
+          }),
+        });
+        showToast("已记录事后进展与反思");
+        await loadDisputeDetail(state.activeDisputeId);
+      });
+  }
+
+  function openDecisionModal(existing = null) {
+    openModal(existing ? "编辑决策" : "新建决策提案",
+      `<div class="field-row"><label>主题</label><input id="m-d-t" required value="${esc(existing?.title || "")}" /></div>
+       <div class="field-row"><label>分类</label><input id="m-d-c" required value="${esc(existing?.category || "大额财务")}" /></div>
+       <div class="field-row"><label>状态</label><select id="m-d-s">${[["pending","待决策"],["approved","已通过"],["rejected","已否决"],["archived","已归档"]].map(([k,v]) => `<option value="${k}" ${existing?.status === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>预算(元)</label><input id="m-d-cost" type="number" value="${existing ? (existing.estimated_cost_cents / 100).toFixed(0) : 0}" /></div>
+       <div class="field-row"><label>影响(1-10)</label><input id="m-d-imp" type="number" min="1" max="10" value="${existing?.score_impact ?? 7}" /></div>
+       <div class="field-row"><label>风险(1-10)</label><input id="m-d-rsk" type="number" min="1" max="10" value="${existing?.score_risk ?? 4}" /></div>
+       <div class="field-row"><label>紧迫(1-10)</label><input id="m-d-urg" type="number" min="1" max="10" value="${existing?.score_urgency ?? 6}" /></div>
+       <div class="field-row"><label>收益</label><textarea id="m-d-p" rows="2">${esc(existing?.pros || "")}</textarea></div>
+       <div class="field-row"><label>风险</label><textarea id="m-d-n" rows="2">${esc(existing?.cons || "")}</textarea></div>
+       <div class="field-row"><label>结论</label><textarea id="m-d-con" rows="2">${esc(existing?.conclusion || "")}</textarea></div>`,
+      async () => {
+        const p = { title: $("m-d-t").value.trim(), category: $("m-d-c").value.trim(), status: $("m-d-s").value, estimated_cost_cents: Math.round(Number($("m-d-cost").value) * 100), score_impact: Number($("m-d-imp").value), score_risk: Number($("m-d-rsk").value), score_urgency: Number($("m-d-urg").value), pros: $("m-d-p").value.trim(), cons: $("m-d-n").value.trim(), conclusion: $("m-d-con").value.trim(), review_date: "" };
+        await api(existing ? `/api/decisions/${existing.id}` : "/api/decisions", { method: existing ? "PUT" : "POST", body: JSON.stringify(p) });
+        showToast("决策已保存");
+        await renderDecisionsTab();
+      });
+  }
+
+  function openResourceModal(existing = null) {
+    openModal(existing ? "编辑资源" : "登记家庭资源",
+      `<div class="field-row"><label>名称</label><input id="m-r-n" required value="${esc(existing?.name || "")}" /></div>
+       <div class="field-row"><label>类别</label><input id="m-r-t" required value="${esc(existing?.resource_type || "保单")}" /></div>
+       <div class="field-row"><label>归属</label><input id="m-r-o" value="${esc(existing?.owner_label || "家庭共有")}" /></div>
+       <div class="field-row"><label>估值(元)</label><input id="m-r-v" type="number" value="${existing ? (existing.valuation_cents / 100).toFixed(0) : 0}" /></div>
+       <div class="field-row"><label>续费(元)</label><input id="m-r-ren" type="number" value="${existing ? (existing.renewal_cost_cents / 100).toFixed(0) : 0}" /></div>
+       <div class="field-row"><label>到期日</label><input id="m-r-exp" type="date" value="${esc(existing?.expires_on || "")}" /></div>
+       <div class="field-row"><label>位置</label><input id="m-r-loc" value="${esc(existing?.location_hint || "")}" /></div>
+       <div class="field-row"><label>备注</label><input id="m-r-note" value="${esc(existing?.note || "")}" /></div>`,
+      async () => {
+        const p = { name: $("m-r-n").value.trim(), resource_type: $("m-r-t").value.trim(), owner_label: $("m-r-o").value.trim(), valuation_cents: Math.round(Number($("m-r-v").value) * 100), renewal_cost_cents: Math.round(Number($("m-r-ren").value) * 100), expires_on: $("m-r-exp").value, location_hint: $("m-r-loc").value.trim(), note: $("m-r-note").value.trim() };
+        await api(existing ? `/api/resources/${existing.id}` : "/api/resources", { method: existing ? "PUT" : "POST", body: JSON.stringify(p) });
+        showToast("资源已保存");
+        await renderDecisionsTab();
+      });
+  }
+
+  window.__homeos = {
+    editAccount: (id) => openAccountModal(state.accounts.find((a) => a.id === id)),
+    deleteAccount: async (id) => { if (confirm("确认删除该账户？")) try { await api(`/api/finance/accounts/${id}`, { method: "DELETE" }); await renderFinance(); } catch (e) { showToast(e.message, true); } },
+    deleteTx: async (id) => { if (confirm("确认删除流水？余额将自动回滚。")) try { await api(`/api/finance/transactions/${id}`, { method: "DELETE" }); await renderFinance(); } catch (e) { showToast(e.message, true); } },
+    deleteBudget: async (id) => { try { await api(`/api/finance/budgets/${id}`, { method: "DELETE" }); await loadBudgets(); } catch (e) { showToast(e.message, true); } },
+    editHolding: (id) => openHoldingModal(state.holdings.find((h) => h.id === id)),
+    deleteHolding: async (id) => { if (confirm("确认删除该持仓？")) try { await api(`/api/invest/holdings/${id}`, { method: "DELETE" }); await renderInvest(); } catch (e) { showToast(e.message, true); } },
+    deleteTrade: async (id) => { if (confirm("确认撤销交易？")) try { await api(`/api/invest/trades/${id}`, { method: "DELETE" }); await renderInvest(); } catch (e) { showToast(e.message, true); } },
+    editDecision: (id) => openDecisionModal(state.decisions.find((d) => d.id === id)),
+    deleteDecision: async (id) => { if (confirm("确认删除决策？")) try { await api(`/api/decisions/${id}`, { method: "DELETE" }); await renderDecisionsTab(); } catch (e) { showToast(e.message, true); } },
+    editResource: (id) => openResourceModal(state.resources.find((r) => r.id === id)),
+    deleteResource: async (id) => { if (confirm("确认删除资源？")) try { await api(`/api/resources/${id}`, { method: "DELETE" }); await renderDecisionsTab(); } catch (e) { showToast(e.message, true); } },
+    selectDispute: (id) => { state.activeDisputeId = id; state.activeRulingIdx = 0; renderDisputesTab().catch((e) => showToast(e.message, true)); },
+    selectProject: (id) => { state.activeProjectId = id; renderProjectsTab().catch((e) => showToast(e.message, true)); },
+    openProjectModal,
+    openProjectUpdateModal,
+    editDispute: () => openDisputeModal(state.activeDisputeDetail?.dispute),
+    deleteDispute: async (id) => { if (confirm("确认删除该争议及其全部裁决记录？")) try { await api(`/api/disputes/${id}`, { method: "DELETE" }); state.activeDisputeId = null; await renderDisputesTab(); } catch (e) { showToast(e.message, true); } },
+    openArgModal,
+    editArg: (argId) => openArgModal((state.activeDisputeDetail?.arguments || []).find((a) => a.id === argId)),
+    deleteArg: async (argId) => { if (confirm("确认删除该条道理？")) try { await api(`/api/disputes/${state.activeDisputeId}/arguments/${argId}`, { method: "DELETE" }); await renderDisputesTab(); } catch (e) { showToast(e.message, true); } },
+    openReflectionModal,
+    deleteReflection: async (refId) => { if (confirm("确认删除该反思记录？")) try { await api(`/api/disputes/${state.activeDisputeId}/reflections/${refId}`, { method: "DELETE" }); await loadDisputeDetail(state.activeDisputeId); } catch (e) { showToast(e.message, true); } },
+    selectRulingRound: (idx) => { state.activeRulingIdx = idx; loadDisputeDetail(state.activeDisputeId); },
+    runAdjudicate: async () => {
+      try {
+        const engine = $("ai-engine-select")?.value || "auto";
+        showToast("正在进行五步边界核验与裁决...");
+        await api(`/api/disputes/${state.activeDisputeId}/adjudicate`, { method: "POST", body: JSON.stringify({ engine }) });
+        state.activeRulingIdx = 0;
+        showToast("裁决书已生成");
+        await renderDisputesTab();
+      } catch (e) { showToast(e.message, true); }
+    },
+    openCreateMemberModal: () => {
+      openModal("为伴侣/家庭成员开设独立账号",
+        `<div class="field-row"><label>账号名</label><input id="m-mem-user" required minlength="2" placeholder="如：wife" /></div>
+         <div class="field-row"><label>称呼/昵称</label><input id="m-mem-disp" required placeholder="如：太太" /></div>
+         <div class="field-row"><label>争议方归属</label><select id="m-mem-side"><option value="side_b">乙方</option><option value="side_a">甲方</option><option value="member">通用成员</option></select></div>
+         <div class="field-row"><label>初始密码</label><input id="m-mem-pw" type="password" required minlength="6" /></div>`,
+        async () => {
+          await api("/api/family/members", {
+            method: "POST",
+            body: JSON.stringify({
+              username: $("m-mem-user").value.trim(),
+              display_name: $("m-mem-disp").value.trim(),
+              party_side: $("m-mem-side").value,
+              password: $("m-mem-pw").value,
+            }),
+          });
+          showToast("成员独立账号已创建");
+          await renderSettings();
+        });
+    },
+    rotateInviteCode: async () => {
+      try {
+        const r = await api("/api/family/invite-code/rotate", { method: "POST" });
+        showToast(`新家庭邀请码：${r.invite_code}`);
+        await renderSettings();
+      } catch (e) { showToast(e.message, true); }
+    },
+  };
+
+  function bindEvents() {
+    $("auth-theme-btn").onclick = cycleTheme;
+    $("theme-toggle-btn").onclick = cycleTheme;
+
+    document.querySelectorAll("#auth-mode-tabs .subtab").forEach((btn) => {
+      btn.onclick = () => {
+        const mode = btn.dataset.authMode;
+        document.querySelectorAll("#auth-mode-tabs .subtab").forEach((b) => b.classList.toggle("active", b === btn));
+        $("login-form").classList.toggle("hidden", mode !== "login");
+        $("join-form").classList.toggle("hidden", mode !== "join");
+      };
+    });
+
+    $("setup-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      $("setup-error").classList.add("hidden");
+      const pw = $("setup-password").value;
+      if (pw !== $("setup-confirm").value) {
+        $("setup-error").textContent = "两次输入的密码不一致";
+        $("setup-error").classList.remove("hidden");
+        return;
+      }
+      try {
+        const res = await api("/api/auth/setup", {
+          method: "POST",
+          body: JSON.stringify({
+            family_name: $("setup-family-name").value.trim(),
+            username: $("setup-username").value.trim(),
+            display_name: $("setup-display-name").value.trim(),
+            password: pw,
+          }),
+        });
+        showAuthGate(true, true, res);
+        showToast(`家庭创建成功！邀请码：${res.invite_code}`);
+        await switchTab("overview");
+      } catch (e) {
+        $("setup-error").textContent = e.message;
+        $("setup-error").classList.remove("hidden");
+      }
+    };
+
+    $("login-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      $("login-error").classList.add("hidden");
+      try {
+        const res = await api("/api/auth/login", {
+          method: "POST",
+          body: JSON.stringify({ username: $("login-username").value.trim(), password: $("login-password").value }),
+        });
+        $("login-password").value = "";
+        showAuthGate(true, true, res);
+        await switchTab("overview");
+      } catch (e) {
+        $("login-error").textContent = e.message;
+        $("login-error").classList.remove("hidden");
+      }
+    };
+
+    $("join-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      $("join-error").classList.add("hidden");
+      try {
+        const res = await api("/api/auth/join", {
+          method: "POST",
+          body: JSON.stringify({
+            invite_code: $("join-code").value.trim(),
+            username: $("join-username").value.trim(),
+            display_name: $("join-display").value.trim(),
+            party_side: $("join-side").value,
+            password: $("join-password").value,
+          }),
+        });
+        $("join-password").value = "";
+        showAuthGate(true, true, res);
+        showToast("已用独立账号加入家庭");
+        await switchTab("overview");
+      } catch (e) {
+        $("join-error").textContent = e.message;
+        $("join-error").classList.remove("hidden");
+      }
+    };
+
+    $("logout-btn").onclick = async () => {
+      await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+      showAuthGate(true, false, { version: state.version });
+    };
+
+    document.querySelectorAll("#main-nav .nav-item").forEach((b) => (b.onclick = () => switchTab(b.dataset.tab).catch((e) => showToast(e.message, true))));
+    document.querySelectorAll("[data-goto]").forEach((b) => (b.onclick = () => switchTab(b.dataset.goto).catch((e) => showToast(e.message, true))));
+    ["finance", "invest", "decisions"].forEach((g) => {
+      $(`${g}-subtabs`).querySelectorAll(".subtab").forEach((b) => (b.onclick = () => switchSubtab(g, b.dataset.subtab)));
+    });
+
+    $("tx-filter-btn").onclick = () => loadTransactions().catch((e) => showToast(e.message, true));
+    $("budget-refresh-btn").onclick = () => loadBudgets().catch((e) => showToast(e.message, true));
+    $("new-account-btn").onclick = () => openAccountModal(null);
+    $("new-tx-btn").onclick = openTxModal;
+    $("new-budget-btn").onclick = openBudgetModal;
+    $("new-holding-btn").onclick = () => openHoldingModal(null);
+    $("new-trade-btn").onclick = openTradeModal;
+    $("new-trade-btn-2").onclick = openTradeModal;
+    $("new-dispute-btn").onclick = () => openDisputeModal(null);
+    $("new-project-btn").onclick = () => openProjectModal(false);
+    $("hist-filter-btn").onclick = () => renderHistoryTab().catch((e) => showToast(e.message, true));
+    $("hist-verify-btn").onclick = async () => {
+      try {
+        const v = await api("/api/history/verify");
+        const badge = $("hist-verify-badge");
+        badge.textContent = v.valid ? `链完整 (${v.total_entries} 条)` : `链异常 #${v.broken_id}`;
+        badge.className = `badge ${v.valid ? "ok" : "danger"}`;
+        showToast(v.valid ? `校验通过：共 ${v.total_entries} 条不可篡改记录，哈希链完整` : "发现哈希链异常！", !v.valid);
+      } catch (e) { showToast(e.message, true); }
+    };
+    $("new-decision-btn").onclick = () => openDecisionModal(null);
+    $("new-resource-btn").onclick = () => openResourceModal(null);
+    $("modal-close-btn").onclick = () => $("modal-dialog").close();
+    $("modal-cancel-btn").onclick = () => $("modal-dialog").close();
+
+    $("targets-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      $("targets-error").classList.add("hidden");
+      const targets = Array.from(document.querySelectorAll("#targets-editor [data-target-class]")).map((r) => ({
+        asset_class: r.dataset.targetClass,
+        target_pct: Number(r.querySelector(".target-pct-input").value || 0),
+        tolerance_pct: Number(r.querySelector(".target-tol-input").value || 5),
+        note: "",
+      }));
+      try {
+        await api("/api/invest/targets", { method: "PUT", body: JSON.stringify({ targets }) });
+        showToast("目标配置已保存");
+        await renderInvest();
+      } catch (e) {
+        $("targets-error").textContent = e.message;
+        $("targets-error").classList.remove("hidden");
+      }
+    };
+
+    $("settings-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        await api("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            family_name: $("set-family-name").value.trim(),
+            fx_usd_cny: Number($("set-usd-cny").value),
+            fx_hkd_cny: Number($("set-hkd-cny").value),
+          }),
+        });
+        $("sidebar-family-name").textContent = $("set-family-name").value.trim();
+        showToast("基础设置已保存");
+      } catch (e) { showToast(e.message, true); }
+    };
+
+    $("ai-settings-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        await api("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            ai_base_url: $("set-ai-url").value.trim(),
+            ai_api_key: $("set-ai-key").value.trim(),
+            ai_model: $("set-ai-model").value.trim(),
+          }),
+        });
+        showToast("AI 裁判配置已保存");
+        await renderSettings();
+      } catch (e) { showToast(e.message, true); }
+    };
+
+    $("test-ai-btn").onclick = async () => {
+      try {
+        const r = await api("/api/ai/test", { method: "POST" });
+        showToast(`AI 接口连通成功 (${r.model})`);
+      } catch (e) { showToast(e.message, true); }
+    };
+
+    $("password-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        await api("/api/auth/change-password", {
+          method: "POST",
+          body: JSON.stringify({ old_password: $("pw-old").value, new_password: $("pw-new").value }),
+        });
+        $("pw-old").value = ""; $("pw-new").value = "";
+        showToast("密码已更新");
+      } catch (e) { showToast(e.message, true); }
+    };
+
+    $("export-btn").onclick = async () => {
+      try {
+        const bundle = await api("/api/export");
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" }));
+        a.download = `homeos-backup-${todayStr()}.json`;
+        a.click();
+        showToast("备份文件已导出");
+      } catch (e) { showToast(e.message, true); }
+    };
+
+    $("import-file").onchange = async (ev) => {
+      const f = ev.target.files?.[0];
+      if (!f) return;
+      try {
+        const bundle = JSON.parse(await f.text());
+        if (!confirm("导入备份将替换当前家庭数据，确认继续？")) return;
+        await api("/api/import", { method: "POST", body: JSON.stringify(bundle) });
+        showToast("备份已恢复");
+        await switchTab("overview");
+      } catch (e) { showToast(`导入失败: ${e.message}`, true); }
+      finally { ev.target.value = ""; }
+    };
+
+    $("demo-btn").onclick = async () => {
+      try { await api("/api/demo/load", { method: "POST" }); showToast("演示数据已加载"); await switchTab("overview"); }
+      catch (e) { showToast(e.message, true); }
+    };
+
+    $("diag-refresh-btn").onclick = () => renderDiagnostics().catch((e) => showToast(e.message, true));
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    bindEvents();
+    bootstrap();
+  });
+})();

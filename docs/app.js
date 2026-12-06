@@ -1,0 +1,1725 @@
+(() => {
+  const THEME_KEY = "homeos_theme";
+  const STORE_KEY = "homeos_pages_vault_v2";
+  const REMOTE_CFG_KEY = "homeos_remote_cfg";
+  const VERSION = "1.26.12";
+
+  const state = {
+    mode: "local",
+    remoteBase: "",
+    remoteToken: "",
+    user: { username: "admin", display_name: "admin", party_side: "side_a", is_admin: true },
+    tab: "overview",
+    subtabs: { finance: "fin-tx", invest: "inv-holdings", decisions: "dec-matrix" },
+    accounts: [],
+    holdings: [],
+    decisions: [],
+    resources: [],
+    targets: [],
+    projects: [],
+    activeProjectId: null,
+    activeProjectDetail: null,
+    disputes: [],
+    activeDisputeId: null,
+    activeDisputeDetail: null,
+    activeRulingIdx: 0,
+    settings: {},
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) =>
+    String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  const fmtCents = (c) => (Number(c || 0) / 100).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmtMoney = (v) => Number(v || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const todayStr = () => new Date().toISOString().slice(0, 10);
+  const monthStr = () => new Date().toISOString().slice(0, 7);
+
+  const ACCOUNT_TYPE_LABEL = {
+    bank: "储蓄卡", cash: "现金/货币", brokerage: "证券账户", alipay: "支付宝", wechat: "微信钱包", credit: "信用卡(负债)", loan: "贷款(负债)",
+  };
+  const CLASS_LABEL = { equity: "权益股票", fund: "基金ETF", bond: "固收债券", cash: "现金备用", other: "另类/黄金" };
+  const SIDE_LABEL = { side_a: "甲方", side_b: "乙方", member: "家庭成员" };
+  const ARG_TYPE_LABEL = {
+    bottom_line: "事前底线/契约",
+    evidence: "客观凭证/记录",
+    fact: "具体事实",
+    cost_impact: "财务/机会成本",
+    principle: "家庭原则主张",
+    emotion_need: "情绪/感受诉求",
+  };
+  const REFL_TYPE_LABEL = {
+    progress: "事后进展",
+    execution_check: "执行验收",
+    reflection: "复盘反思",
+    apology: "沟通修复",
+    agreement_update: "规则修订",
+  };
+
+  async function pbkdf2Hash(password, saltHex) {
+    const enc = new TextEncoder();
+    const keyMat = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+    const saltBytes = new Uint8Array(saltHex.match(/.{2}/g).map((b) => parseInt(b, 16)));
+    const bits = await crypto.subtle.deriveBits(
+      { name: "PBKDF2", salt: saltBytes, iterations: 100000, hash: "SHA-256" },
+      keyMat,
+      256
+    );
+    return Array.from(new Uint8Array(bits)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function randomHex(len = 16) {
+    const arr = new Uint8Array(len);
+    crypto.getRandomValues(arr);
+    return Array.from(arr).map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function genInviteCode() {
+    return "HOME-" + randomHex(3).toUpperCase();
+  }
+
+  async function sha256Hex(str) {
+    const bits = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+    return Array.from(new Uint8Array(bits)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function defaultVault() {
+    return {
+      family: { id: 1, name: "家庭财富与决策中心", invite_code: genInviteCode() },
+      users: [],
+      logs: [`${new Date().toISOString()} | HomeOS Pages local vault ready`],
+      settings: {
+        family_name: "家庭财富与决策中心",
+        base_currency: "CNY",
+        fx_usd_cny: "7.20",
+        fx_hkd_cny: "0.92",
+        ai_base_url: "",
+        ai_api_key: "",
+        ai_model: "gpt-4o-mini",
+      },
+      nextId: 100,
+      accounts: [],
+      transactions: [],
+      budgets: [],
+      holdings: [],
+      investment_trades: [],
+      allocation_targets: [
+        { asset_class: "equity", target_pct: 45, tolerance_pct: 5, note: "股票/指数权益类" },
+        { asset_class: "fund", target_pct: 20, tolerance_pct: 5, note: "主动/ETF基金配置" },
+        { asset_class: "bond", target_pct: 15, tolerance_pct: 5, note: "国债/固收稳健资产" },
+        { asset_class: "cash", target_pct: 15, tolerance_pct: 5, note: "货币基金与活期备用金" },
+        { asset_class: "other", target_pct: 5, tolerance_pct: 3, note: "黄金/REITs/另类资产" },
+      ],
+      decisions: [],
+      resources: [],
+      disputes: [],
+      dispute_arguments: [],
+      dispute_rulings: [],
+      dispute_reflections: [],
+      projects: [],
+      project_updates: [],
+      immutable_history: [],
+    };
+  }
+
+  async function appendLocalHistory(v, entityType, entityId, parentType, parentId, action, me, summary, beforeVal, afterVal) {
+    v.immutable_history = v.immutable_history || [];
+    const prevHash = v.immutable_history.length ? v.immutable_history[v.immutable_history.length - 1].entry_hash : "GENESIS";
+    const id = ++v.nextId;
+    const createdAt = new Date().toISOString();
+    const beforeJson = beforeVal == null ? null : typeof beforeVal === "string" ? beforeVal : JSON.stringify(beforeVal);
+    const afterJson = afterVal == null ? null : typeof afterVal === "string" ? afterVal : JSON.stringify(afterVal);
+    const payload = `${prevHash}|${entityType}|${entityId}|${parentType || ""}|${parentId ?? ""}|${action}|${me?.id || 0}|${summary}|${beforeJson || ""}|${afterJson || ""}|${createdAt}`;
+    const entryHash = await sha256Hex(payload);
+    v.immutable_history.push({
+      id,
+      entity_type: entityType,
+      entity_id: entityId,
+      parent_entity_type: parentType || null,
+      parent_entity_id: parentId ?? null,
+      action,
+      actor_user_id: me?.id || null,
+      actor_name: me?.display_name || "系统",
+      actor_side: me?.party_side || "system",
+      summary,
+      before_json: beforeJson,
+      after_json: afterJson,
+      prev_hash: prevHash,
+      entry_hash: entryHash,
+      created_at: createdAt,
+    });
+  }
+
+  function loadVault() {
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      return raw ? JSON.parse(raw) : defaultVault();
+    } catch {
+      return defaultVault();
+    }
+  }
+
+  function saveVault(v) {
+    localStorage.setItem(STORE_KEY, JSON.stringify(v));
+  }
+
+  function logLocal(v, msg) {
+    v.logs = [...(v.logs || []).slice(-199), `${new Date().toISOString()} | ${msg}`];
+  }
+
+  function currentVaultUser(v) {
+    const uname = sessionStorage.getItem("homeos_pages_user");
+    if (!uname) return null;
+    return (v.users || []).find((u) => u.username === uname) || null;
+  }
+
+  function fxMult(cur, settings) {
+    const c = (cur || "CNY").toUpperCase();
+    if (c === "USD") return Number(settings.fx_usd_cny || 7.2);
+    if (c === "HKD") return Number(settings.fx_hkd_cny || 0.92);
+    return 1;
+  }
+
+  function applyLocalTxDelta(v, accId, toId, txType, amt, sign) {
+    const src = v.accounts.find((a) => a.id === accId);
+    if (!src) throw new Error("账户不存在");
+    if (txType === "income") {
+      src.balance_cents += (src.is_liability ? -amt : amt) * sign;
+    } else if (txType === "expense") {
+      src.balance_cents += (src.is_liability ? amt : -amt) * sign;
+    } else if (txType === "transfer") {
+      const dst = v.accounts.find((a) => a.id === toId);
+      if (!dst || dst.id === src.id) throw new Error("转入账户无效");
+      src.balance_cents += (src.is_liability ? amt : -amt) * sign;
+      dst.balance_cents += (dst.is_liability ? -amt : amt) * sign;
+    }
+  }
+
+  function daysUntil(dateStr) {
+    if (!dateStr) return null;
+    const t = new Date(`${dateStr}T00:00:00Z`).getTime();
+    if (Number.isNaN(t)) return null;
+    const now = new Date();
+    const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    return Math.round((t - todayUtc) / 86400000);
+  }
+
+  function runLocalBoundaryEngine(dispute, args) {
+    const sideAFacts = [], sideBFacts = [], emotional = [], pointRulings = [];
+    let scoreA = 0, scoreB = 0, aObj = 0, bObj = 0, aEmo = 0, bEmo = 0;
+    const rulesLower = (dispute.boundary_rules || "").toLowerCase();
+
+    for (const a of args) {
+      const isA = a.party_side === "side_a";
+      const sLabel = isA ? dispute.side_a_label : dispute.side_b_label;
+      const w = Math.max(1, Math.min(5, Number(a.weight_claim || 3)));
+      const mult = { bottom_line: 2.2, evidence: 2.0, fact: 1.8, cost_impact: 1.7, principle: 1.3, emotion_need: 0.5 }[a.arg_type] || 1.0;
+      const mentions = rulesLower.length > 0 && rulesLower.split(/[\s,，。；;：:]+/).filter((t) => t.length >= 2).some((t) => `${a.title} ${a.content}`.toLowerCase().includes(t));
+
+      let verdict = "partial", reason = "原则立场具参考性，但缺客观证据。", pts = w * 1.1;
+      if (a.arg_type === "emotion_need") {
+        isA ? aEmo++ : bEmo++;
+        emotional.push(`[${sLabel}] ${a.title}：${a.content}`);
+        verdict = "rejected";
+        reason = "属于个人情绪或主观感受表达，值得沟通安抚但不构成边界裁判依据。";
+        pts = 0.5 * w;
+      } else if ((a.content || "").length < 10) {
+        emotional.push(`[${sLabel}] ${a.title}（陈述过短待举证）`);
+        verdict = "rejected";
+        reason = "陈述过短缺少具体时间或事实依据，不予采信。";
+        pts = 0.4 * w;
+      } else if (["bottom_line", "evidence", "fact", "cost_impact"].includes(a.arg_type) || mentions) {
+        isA ? aObj++ : bObj++;
+        (isA ? sideAFacts : sideBFacts).push(`${a.title}：${a.content}`);
+        verdict = "accepted";
+        reason = mentions ? "命中预设家庭边界规则且有客观支撑，予以采信。" : "提供了客观事实、成本或底线依据，予以采信。";
+        pts = w * mult * (mentions ? 1.35 : 1.0);
+      } else {
+        (isA ? sideAFacts : sideBFacts).push(`${a.title}（原则主张）`);
+      }
+      isA ? (scoreA += pts) : (scoreB += pts);
+      pointRulings.push({ argument_id: a.id, party_side: a.party_side, title: a.title, verdict, reason });
+    }
+
+    const total = scoreA + scoreB;
+    let ratioA = total > 0.01 ? Math.round((scoreA / total) * 100) : 56;
+    ratioA = Math.max(10, Math.min(90, ratioA));
+    let ratioB = 100 - ratioA;
+    if (Math.abs(ratioA - ratioB) < 12) {
+      if (scoreA > scoreB || (scoreA === scoreB && aObj >= bObj)) { ratioA = 56; ratioB = 44; }
+      else { ratioA = 44; ratioB = 56; }
+    }
+    const primary = ratioA > ratioB ? "side_a" : "side_b";
+    const winner = primary === "side_a" ? dispute.side_a_label : dispute.side_b_label;
+    const loser = primary === "side_a" ? dispute.side_b_label : dispute.side_a_label;
+    const reviewDate = new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10);
+
+    return {
+      engine: "rules",
+      model_name: "homeos-boundary-engine-v1",
+      step1_facts_emotions: {
+        side_a_facts: sideAFacts,
+        side_b_facts: sideBFacts,
+        emotional_or_unverified: emotional,
+        core_conflict: `围绕「${dispute.title}」（${dispute.category}）的边界规则与事实举证分歧。`,
+      },
+      step2_boundary_checks: [
+        { dimension: "1. 事实与情绪剥离边界", status: aEmo > aObj || bEmo > bObj ? "tense" : "compliant", side_affected: aEmo > bEmo ? dispute.side_a_label : bEmo > aEmo ? dispute.side_b_label : "双方", detail: `${dispute.side_a_label} 客观证据 ${aObj} 条(情绪 ${aEmo})；${dispute.side_b_label} 客观证据 ${bObj} 条(情绪 ${bEmo})。` },
+        { dimension: "2. 事前家庭边界契约", status: dispute.boundary_rules ? "compliant" : "tense", side_affected: "双方共同规则", detail: dispute.boundary_rules ? `对照设定边界「${dispute.boundary_rules}」核验。` : "未预设书面规则，按客观成本与举证力裁定。" },
+        { dimension: "3. 权责对等与可执行性", status: Math.abs(scoreA - scoreB) > 3 ? "breached" : "tense", side_affected: loser, detail: "单方不得凭情绪诉求将无限成本转嫁给另一方。" },
+      ],
+      step3_point_rulings: pointRulings,
+      primary_supported_side: primary,
+      ratio_side_a: ratioA,
+      ratio_side_b: ratioB,
+      decisive_verdict: `经五步边界核验，明确支持【${winner}】核心主张（${ratioA}% : ${ratioB}%）。${loser}须优先调整争议行为，拒绝各打五十大板。`,
+      anti_fence_sitting_note: `拒绝 50/50 和稀泥：${dispute.side_a_label} 证据分 ${scoreA.toFixed(1)} vs ${dispute.side_b_label} ${scoreB.toFixed(1)}，按边界优先原则决出主次。`,
+      action_items: {
+        side_a_actions: [primary === "side_a" ? "坚持边界同时安抚对方情绪并记录执行。" : "按裁决调整诉求，补充新证据可申请复裁。"],
+        side_b_actions: [primary === "side_b" ? "按主支持方案落地并在14天内记录进展。" : "正视被驳回论点，7日内给出具体改进措施。"],
+        shared_rule_update: `建议将「${dispute.title}」的裁决尺度写入长期家庭规则。`,
+      },
+      review_date: reviewDate,
+    };
+  }
+
+  async function callLocalLlm(v, dispute, args, refs) {
+    const base = (v.settings.ai_base_url || "").trim().replace(/\/+$/, "");
+    const key = (v.settings.ai_api_key || "").trim();
+    const model = (v.settings.ai_model || "gpt-4o-mini").trim();
+    if (!base || !key) throw new Error("未配置 AI 接口与 Key");
+    const endpoint = base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
+    const sys = `你是 HomeOS 家庭理性边界裁判 AI。分五步判断边界，严禁和稀泥、禁止 50/50。必须输出纯 JSON：ratio_side_a + ratio_side_b == 100 且 |ratio_side_a - ratio_side_b| >= 10，并覆盖每条 argument_id。`;
+    const usr = JSON.stringify({ dispute, arguments: args, reflections: refs });
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ model, temperature: 0.2, messages: [{ role: "system", content: sys }, { role: "user", content: usr }] }),
+    });
+    const json = await resp.json();
+    if (!resp.ok) throw new Error(json.error?.message || `HTTP ${resp.status}`);
+    const content = json.choices?.[0]?.message?.content || "";
+    const match = content.match(/\{[\s\S]*\}/);
+    if (!match) throw new Error("AI 响应未包含 JSON");
+    const parsed = JSON.parse(match[0]);
+    let ra = Math.max(5, Math.min(95, Number(parsed.ratio_side_a || 56)));
+    let rb = 100 - ra;
+    if (Math.abs(ra - rb) < 10) { ra = parsed.primary_supported_side === "side_b" ? 44 : 56; rb = 100 - ra; }
+    parsed.ratio_side_a = ra;
+    parsed.ratio_side_b = rb;
+    parsed.engine = "llm";
+    parsed.model_name = model;
+    return parsed;
+  }
+
+  async function localApi(path, options = {}) {
+    const method = (options.method || "GET").toUpperCase();
+    const body = options.body ? JSON.parse(options.body) : null;
+    const v = loadVault();
+    const [cleanPath, qs] = path.split("?");
+    const params = new URLSearchParams(qs || "");
+
+    if (cleanPath === "/healthz") return { ok: true, service: "homeOs-pages", version: VERSION };
+    if (cleanPath === "/api/version") return { ok: true, service: "homeOs-pages", version: VERSION, mode: "browser-vault" };
+
+    if (cleanPath === "/api/auth/status") {
+      const cur = currentVaultUser(v);
+      return {
+        ok: true,
+        initialized: (v.users || []).length > 0,
+        authenticated: Boolean(cur),
+        username: cur?.username || null,
+        display_name: cur?.display_name || null,
+        party_side: cur?.party_side || null,
+        is_admin: Boolean(cur?.is_admin),
+        family_name: v.family?.name || v.settings.family_name,
+        version: VERSION,
+      };
+    }
+
+    if (cleanPath === "/api/auth/setup" && method === "POST") {
+      if ((v.users || []).length > 0) throw new Error("家庭已初始化，请登录或凭邀请码加入");
+      const salt = randomHex(16);
+      const hash = await pbkdf2Hash(body.password, salt);
+      const u = {
+        id: 1,
+        username: body.username.trim(),
+        display_name: (body.display_name || body.username).trim(),
+        party_side: "side_a",
+        is_admin: true,
+        salt,
+        hash,
+      };
+      v.family = { id: 1, name: (body.family_name || "家庭财富与决策中心").trim(), invite_code: genInviteCode() };
+      v.settings.family_name = v.family.name;
+      v.users = [u];
+      logLocal(v, `family initialized by '${u.username}'`);
+      saveVault(v);
+      sessionStorage.setItem("homeos_pages_user", u.username);
+      return { ok: true, ...u, family_name: v.family.name, invite_code: v.family.invite_code, token: "local" };
+    }
+
+    if (cleanPath === "/api/auth/join" && method === "POST") {
+      if (body.invite_code.trim().toUpperCase() !== v.family?.invite_code) throw new Error("家庭邀请码无效");
+      if (v.users.some((u) => u.username === body.username.trim())) throw new Error("账号名已存在");
+      const salt = randomHex(16);
+      const hash = await pbkdf2Hash(body.password, salt);
+      const u = {
+        id: ++v.nextId,
+        username: body.username.trim(),
+        display_name: (body.display_name || body.username).trim(),
+        party_side: body.party_side || "side_b",
+        is_admin: false,
+        salt,
+        hash,
+      };
+      v.users.push(u);
+      saveVault(v);
+      sessionStorage.setItem("homeos_pages_user", u.username);
+      return { ok: true, ...u, family_name: v.family.name, token: "local" };
+    }
+
+    if (cleanPath === "/api/auth/login" && method === "POST") {
+      const u = (v.users || []).find((x) => x.username === body.username.trim());
+      if (!u) throw new Error("用户名或密码错误");
+      const check = await pbkdf2Hash(body.password, u.salt);
+      if (check !== u.hash) throw new Error("用户名或密码错误");
+      sessionStorage.setItem("homeos_pages_user", u.username);
+      logLocal(v, `user '${u.username}' unlocked vault`);
+      saveVault(v);
+      return { ok: true, ...u, family_name: v.family.name, token: "local" };
+    }
+
+    if (cleanPath === "/api/auth/logout" && method === "POST") {
+      sessionStorage.removeItem("homeos_pages_user");
+      return { ok: true };
+    }
+
+    const me = currentVaultUser(v);
+    if (!me) throw new Error("请先登录解锁");
+
+    if (cleanPath === "/api/auth/change-password" && method === "POST") {
+      if (await pbkdf2Hash(body.old_password, me.salt) !== me.hash) throw new Error("原密码错误");
+      const ns = randomHex(16);
+      me.salt = ns;
+      me.hash = await pbkdf2Hash(body.new_password, ns);
+      saveVault(v);
+      return { ok: true };
+    }
+
+    if (cleanPath === "/api/family/members" && method === "GET") {
+      return {
+        ok: true,
+        family_name: v.family.name,
+        invite_code: me.is_admin ? v.family.invite_code : null,
+        members: v.users.map(({ id, username, display_name, party_side, is_admin }) => ({ id, username, display_name, party_side, is_admin })),
+      };
+    }
+    if (cleanPath === "/api/family/members" && method === "POST") {
+      if (!me.is_admin) throw new Error("仅管理员可直接开设成员账号");
+      if (v.users.some((u) => u.username === body.username.trim())) throw new Error("账号已存在");
+      const salt = randomHex(16);
+      const hash = await pbkdf2Hash(body.password, salt);
+      const u = { id: ++v.nextId, username: body.username.trim(), display_name: (body.display_name || body.username).trim(), party_side: body.party_side || "side_b", is_admin: false, salt, hash };
+      v.users.push(u);
+      saveVault(v);
+      return { ok: true, id: u.id };
+    }
+    if (cleanPath === "/api/family/invite-code/rotate" && method === "POST") {
+      if (!me.is_admin) throw new Error("仅管理员可刷新邀请码");
+      v.family.invite_code = genInviteCode();
+      saveVault(v);
+      return { ok: true, invite_code: v.family.invite_code };
+    }
+
+    if (cleanPath === "/api/overview") {
+      let cashAssets = 0, liab = 0;
+      for (const a of v.accounts) {
+        if (a.archived) continue;
+        const cny = Math.round(a.balance_cents * fxMult(a.currency, v.settings));
+        if (a.is_liability) liab += cny; else cashAssets += cny;
+      }
+      const holdings = computeHoldings(v);
+      const rebalance = computeRebalance(v, holdings);
+      const invMv = holdings.reduce((s, h) => s + h.market_value_cny, 0);
+      const invCost = holdings.reduce((s, h) => s + h.cost_basis_cny, 0);
+      const resVal = v.resources.reduce((s, r) => s + Number(r.valuation_cents || 0), 0);
+      const invCents = Math.round(invMv * 100);
+      const liquidNet = cashAssets + invCents - liab;
+      const ym = monthStr();
+      let mInc = 0, mExp = 0;
+      for (const t of v.transactions) {
+        if (t.occurred_on.startsWith(ym)) {
+          if (t.tx_type === "income") mInc += t.amount_cents;
+          if (t.tx_type === "expense") mExp += t.amount_cents;
+        }
+      }
+      return {
+        ok: true,
+        month: ym,
+        kpis: {
+          cash_assets_cents: cashAssets,
+          invest_assets_cents: invCents,
+          resource_valuation_cents: resVal,
+          liabilities_cents: liab,
+          liquid_net_worth_cents: liquidNet,
+          total_wealth_cents: liquidNet + resVal,
+          month_income_cents: mInc,
+          month_expense_cents: mExp,
+          month_net_cents: mInc - mExp,
+          invest_pnl_cny: Number((invMv - invCost).toFixed(2)),
+          open_disputes_count: (v.disputes || []).filter((d) => d.status === "open" || d.status === "ruled").length,
+          active_projects_count: (v.projects || []).filter((p) => ["planning", "in_progress", "paused"].includes(p.status)).length,
+          history_count: (v.immutable_history || []).length,
+        },
+        rebalance,
+        pending_decisions: v.decisions.filter((d) => d.status === "pending").slice(0, 5),
+        expiring_resources: v.resources.map((r) => ({ ...r, days_until_expiry: daysUntil(r.expires_on) })).filter((r) => r.days_until_expiry !== null && r.days_until_expiry <= 60),
+      };
+    }
+
+    // Finance
+    if (cleanPath === "/api/finance/accounts" && method === "GET") return { ok: true, items: v.accounts };
+    if (cleanPath === "/api/finance/accounts" && method === "POST") {
+      const id = ++v.nextId;
+      const isLiab = body.is_liability ?? (body.account_type === "credit" || body.account_type === "loan");
+      const rec = { id, ...body, is_liability: Boolean(isLiab), archived: false };
+      v.accounts.push(rec);
+      await appendLocalHistory(v, "account", id, null, null, "create", me, `创建账户：${body.name}`, null, rec);
+      saveVault(v);
+      return { ok: true, id };
+    }
+    if (cleanPath.startsWith("/api/finance/accounts/") && method === "PUT") {
+      const id = Number(cleanPath.split("/").pop());
+      const a = v.accounts.find((x) => x.id === id);
+      if (!a) throw new Error("账户不存在");
+      const before = { ...a };
+      Object.assign(a, body);
+      await appendLocalHistory(v, "account", id, null, null, "update", me, `更新账户：${a.name}`, before, a);
+      saveVault(v);
+      return { ok: true };
+    }
+    if (cleanPath.startsWith("/api/finance/accounts/") && method === "DELETE") {
+      const id = Number(cleanPath.split("/").pop());
+      if (v.transactions.some((t) => t.account_id === id || t.transfer_to_account_id === id)) throw new Error("账户下有流水不可删除");
+      const before = v.accounts.find((x) => x.id === id);
+      v.accounts = v.accounts.filter((x) => x.id !== id);
+      await appendLocalHistory(v, "account", id, null, null, "delete", me, `删除账户：${before?.name || id}`, before, null);
+      saveVault(v);
+      return { ok: true };
+    }
+    if (cleanPath === "/api/finance/transactions" && method === "GET") {
+      const m = params.get("month") || "", aid = params.get("account_id") ? Number(params.get("account_id")) : null, tt = params.get("tx_type") || "", q = (params.get("q") || "").toLowerCase();
+      const accName = (id) => v.accounts.find((a) => a.id === id)?.name || "";
+      const items = v.transactions
+        .filter((t) => (!m || t.occurred_on.startsWith(m)) && (!aid || t.account_id === aid || t.transfer_to_account_id === aid) && (!tt || t.tx_type === tt) && (!q || `${t.category} ${t.merchant} ${t.note}`.toLowerCase().includes(q)))
+        .sort((a, b) => b.occurred_on.localeCompare(a.occurred_on) || b.id - a.id)
+        .map((t) => ({ ...t, account_name: accName(t.account_id), transfer_to_account_name: t.transfer_to_account_id ? accName(t.transfer_to_account_id) : null }));
+      return { ok: true, items };
+    }
+    if (cleanPath === "/api/finance/transactions" && method === "POST") {
+      const id = ++v.nextId;
+      applyLocalTxDelta(v, body.account_id, body.transfer_to_account_id, body.tx_type, body.amount_cents, 1);
+      const rec = { id, ...body };
+      v.transactions.push(rec);
+      await appendLocalHistory(v, "transaction", id, "account", body.account_id, "create", me, `记账(${body.tx_type})：${body.category}`, null, rec);
+      saveVault(v);
+      return { ok: true, id };
+    }
+    if (cleanPath.startsWith("/api/finance/transactions/") && method === "DELETE") {
+      const id = Number(cleanPath.split("/").pop());
+      const idx = v.transactions.findIndex((t) => t.id === id);
+      if (idx === -1) throw new Error("流水不存在");
+      const t = v.transactions[idx];
+      applyLocalTxDelta(v, t.account_id, t.transfer_to_account_id, t.tx_type, t.amount_cents, -1);
+      v.transactions.splice(idx, 1);
+      await appendLocalHistory(v, "transaction", id, "account", t.account_id, "delete", me, `冲销删除流水：${t.category}`, t, null);
+      saveVault(v);
+      return { ok: true };
+    }
+    if (cleanPath === "/api/finance/budgets" && method === "GET") {
+      const m = params.get("month") || monthStr();
+      return {
+        ok: true,
+        month: m,
+        items: v.budgets.filter((b) => b.month === m).map((b) => {
+          const spent = v.transactions.filter((t) => t.tx_type === "expense" && t.occurred_on.startsWith(m) && t.category === b.category).reduce((s, t) => s + t.amount_cents, 0);
+          return { ...b, spent_cents: spent, remaining_cents: b.limit_cents - spent, usage_pct: b.limit_cents > 0 ? Number(((spent / b.limit_cents) * 100).toFixed(1)) : 0, over_budget: spent > b.limit_cents };
+        }),
+      };
+    }
+    if (cleanPath === "/api/finance/budgets" && method === "POST") {
+      const ex = v.budgets.find((b) => b.month === body.month && b.category === body.category);
+      if (ex) Object.assign(ex, body); else v.budgets.push({ id: ++v.nextId, ...body });
+      saveVault(v);
+      return { ok: true };
+    }
+    if (cleanPath.startsWith("/api/finance/budgets/") && method === "DELETE") {
+      v.budgets = v.budgets.filter((b) => b.id !== Number(cleanPath.split("/").pop()));
+      saveVault(v);
+      return { ok: true };
+    }
+    if (cleanPath === "/api/finance/cashflow") {
+      const map = new Map();
+      for (const t of v.transactions) {
+        if (t.tx_type !== "income" && t.tx_type !== "expense") continue;
+        const ym = t.occurred_on.slice(0, 7);
+        const cur = map.get(ym) || { income: 0, expense: 0 };
+        t.tx_type === "income" ? (cur.income += t.amount_cents) : (cur.expense += t.amount_cents);
+        map.set(ym, cur);
+      }
+      const series = Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0])).map(([month, val]) => ({
+        month, income_cents: val.income, expense_cents: val.expense, net_cents: val.income - val.expense,
+        savings_rate_pct: val.income > 0 ? Number((((val.income - val.expense) / val.income) * 100).toFixed(1)) : 0,
+      }));
+      const activeMonth = series.length ? series[series.length - 1].month : monthStr();
+      const catMap = new Map(); let totalExp = 0;
+      for (const t of v.transactions) {
+        if (t.tx_type === "expense" && t.occurred_on.startsWith(activeMonth)) {
+          catMap.set(t.category, (catMap.get(t.category) || 0) + t.amount_cents);
+          totalExp += t.amount_cents;
+        }
+      }
+      const expense_categories = Array.from(catMap.entries()).sort((a, b) => b[1] - a[1]).map(([category, amount_cents]) => ({
+        category, amount_cents, share_pct: totalExp > 0 ? Number(((amount_cents / totalExp) * 100).toFixed(1)) : 0,
+      }));
+      return { ok: true, series, active_month: activeMonth, expense_categories };
+    }
+
+    // Invest
+    if (cleanPath === "/api/invest/holdings" && method === "GET") return { ok: true, items: computeHoldings(v) };
+    if (cleanPath === "/api/invest/holdings" && method === "POST") { const id = ++v.nextId; const rec = { id, ...body }; v.holdings.push(rec); await appendLocalHistory(v, "holding", id, null, null, "create", me, `新增持仓：${body.name}(${body.symbol})`, null, rec); saveVault(v); return { ok: true, id }; }
+    if (cleanPath.startsWith("/api/invest/holdings/") && method === "PUT") { const id = Number(cleanPath.split("/").pop()); const h = v.holdings.find((x) => x.id === id); if (!h) throw new Error("持仓不存在"); const before = { ...h }; Object.assign(h, body); await appendLocalHistory(v, "holding", id, null, null, "update", me, `更新持仓：${h.name}`, before, h); saveVault(v); return { ok: true }; }
+    if (cleanPath.startsWith("/api/invest/holdings/") && method === "DELETE") { const id = Number(cleanPath.split("/").pop()); const before = v.holdings.find((x) => x.id === id); v.holdings = v.holdings.filter((x) => x.id !== id); v.investment_trades = v.investment_trades.filter((t) => t.holding_id !== id); await appendLocalHistory(v, "holding", id, null, null, "delete", me, `删除持仓：${before?.name || id}`, before, null); saveVault(v); return { ok: true }; }
+    if (cleanPath === "/api/invest/trades" && method === "GET") return { ok: true, items: v.investment_trades.map((t) => ({ ...t, symbol: v.holdings.find((x) => x.id === t.holding_id)?.symbol || "", holding_name: v.holdings.find((x) => x.id === t.holding_id)?.name || "" })) };
+    if (cleanPath === "/api/invest/trades" && method === "POST") {
+      const h = v.holdings.find((x) => x.id === body.holding_id);
+      if (!h) throw new Error("持仓不存在");
+      let total = 0;
+      if (body.side === "buy") { total = body.quantity * body.price + (body.fee || 0); const nq = h.quantity + body.quantity; h.avg_cost = nq > 0 ? (h.quantity * h.avg_cost + total) / nq : 0; h.quantity = nq; if (body.price > 0) h.current_price = body.price; }
+      else if (body.side === "sell") { if (body.quantity > h.quantity + 1e-9) throw new Error("超出持仓"); h.quantity = Math.max(0, h.quantity - body.quantity); if (h.quantity <= 1e-9) { h.quantity = 0; h.avg_cost = 0; } total = Math.max(0, body.quantity * body.price - (body.fee || 0)); }
+      else { total = Math.max(0, (body.quantity > 0 ? body.quantity * body.price : body.price) - (body.fee || 0)); }
+      const id = ++v.nextId; const tr = { id, ...body, total_amount: Number(total.toFixed(2)) }; v.investment_trades.unshift(tr); await appendLocalHistory(v, "trade", id, "holding", h.id, "create", me, `投资交易(${body.side})：${h.name}`, null, tr); saveVault(v); return { ok: true, id };
+    }
+    if (cleanPath.startsWith("/api/invest/trades/") && method === "DELETE") { v.investment_trades = v.investment_trades.filter((t) => t.id !== Number(cleanPath.split("/").pop())); saveVault(v); return { ok: true }; }
+    if (cleanPath === "/api/invest/targets" && method === "GET") return { ok: true, items: v.allocation_targets };
+    if (cleanPath === "/api/invest/targets" && method === "PUT") {
+      const sum = body.targets.reduce((s, t) => s + Number(t.target_pct || 0), 0);
+      if (Math.abs(sum - 100) > 0.5) throw new Error(`比例之和须为 100%`);
+      v.allocation_targets = body.targets; saveVault(v); return { ok: true };
+    }
+    if (cleanPath === "/api/invest/summary") {
+      const holdings = computeHoldings(v), rebalance = computeRebalance(v, holdings);
+      const totalMv = holdings.reduce((s, h) => s + h.market_value_cny, 0), totalCost = holdings.reduce((s, h) => s + h.cost_basis_cny, 0), pnl = totalMv - totalCost;
+      const divs = v.investment_trades.filter((t) => t.side === "dividend").reduce((s, t) => s + t.total_amount, 0);
+      const top5 = holdings.map((h) => h.market_value_cny).sort((a, b) => b - a).slice(0, 5).reduce((a, b) => a + b, 0);
+      return { ok: true, total_market_value_cny: Number(totalMv.toFixed(2)), total_cost_cny: Number(totalCost.toFixed(2)), unrealized_pnl_cny: Number(pnl.toFixed(2)), unrealized_pnl_pct: totalCost > 0 ? Number(((pnl / totalCost) * 100).toFixed(2)) : 0, total_dividends_cny: Number(divs.toFixed(2)), holdings_count: holdings.length, top5_concentration_pct: totalMv > 0 ? Number(((top5 / totalMv) * 100).toFixed(1)) : 0, rebalance };
+    }
+
+    // Disputes, AI Ruling & Reflections
+    if (cleanPath === "/api/disputes" && method === "GET") {
+      const items = (v.disputes || []).map((d) => {
+        const args = (v.dispute_arguments || []).filter((a) => a.dispute_id === d.id);
+        const rulings = (v.dispute_rulings || []).filter((r) => r.dispute_id === d.id).sort((a, b) => b.round_no - a.round_no);
+        const refs = (v.dispute_reflections || []).filter((f) => f.dispute_id === d.id);
+        return {
+          ...d,
+          side_a_count: args.filter((a) => a.party_side === "side_a").length,
+          side_b_count: args.filter((a) => a.party_side === "side_b").length,
+          rulings_count: rulings.length,
+          reflections_count: refs.length,
+          latest_ruling: rulings[0] || null,
+        };
+      });
+      return { ok: true, items };
+    }
+    if (cleanPath === "/api/disputes" && method === "POST") {
+      const id = ++v.nextId;
+      const rec = { id, ...body, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+      v.disputes.unshift(rec);
+      await appendLocalHistory(v, "dispute", id, null, null, "create", me, `发起家庭争议：${body.title}`, null, rec);
+      saveVault(v);
+      return { ok: true, id };
+    }
+    const dispMatch = cleanPath.match(/^\/api\/disputes\/(\d+)$/);
+    if (dispMatch) {
+      const id = Number(dispMatch[1]);
+      const d = (v.disputes || []).find((x) => x.id === id);
+      if (!d) throw new Error("争议不存在");
+      if (method === "GET") {
+        return {
+          ok: true,
+          dispute: d,
+          arguments: (v.dispute_arguments || []).filter((a) => a.dispute_id === id).map((a) => ({ ...a, can_edit: a.author_user_id === me.id })),
+          rulings: (v.dispute_rulings || []).filter((r) => r.dispute_id === id).sort((a, b) => b.round_no - a.round_no),
+          reflections: (v.dispute_reflections || []).filter((f) => f.dispute_id === id).map((f) => ({ ...f, can_delete: f.author_user_id === me.id })),
+        };
+      }
+      if (method === "PUT") { const before = { ...d }; Object.assign(d, body, { updated_at: new Date().toISOString() }); await appendLocalHistory(v, "dispute", id, null, null, "update", me, `更新争议：${d.title}`, before, d); saveVault(v); return { ok: true }; }
+      if (method === "DELETE") {
+        const before = { ...d };
+        v.disputes = v.disputes.filter((x) => x.id !== id);
+        v.dispute_arguments = v.dispute_arguments.filter((x) => x.dispute_id !== id);
+        v.dispute_rulings = v.dispute_rulings.filter((x) => x.dispute_id !== id);
+        v.dispute_reflections = v.dispute_reflections.filter((x) => x.dispute_id !== id);
+        await appendLocalHistory(v, "dispute", id, null, null, "delete", me, `删除争议：${before.title}`, before, null);
+        saveVault(v);
+        return { ok: true };
+      }
+    }
+    const argPostMatch = cleanPath.match(/^\/api\/disputes\/(\d+)\/arguments$/);
+    if (argPostMatch && method === "POST") {
+      const did = Number(argPostMatch[1]);
+      const side = (me.party_side === "side_a" || me.party_side === "side_b") ? me.party_side : (body.party_side || "side_a");
+      const id = ++v.nextId;
+      const rec = { id, dispute_id: did, author_user_id: me.id, author_name: me.display_name, party_side: side, ...body, created_at: new Date().toISOString() };
+      v.dispute_arguments.push(rec);
+      await appendLocalHistory(v, "dispute_argument", id, "dispute", did, "create", me, `提交道理：${body.title}`, null, rec);
+      saveVault(v);
+      return { ok: true, id, party_side: side };
+    }
+    const argItemMatch = cleanPath.match(/^\/api\/disputes\/(\d+)\/arguments\/(\d+)$/);
+    if (argItemMatch) {
+      const did = Number(argItemMatch[1]);
+      const argId = Number(argItemMatch[2]);
+      const a = v.dispute_arguments.find((x) => x.id === argId);
+      if (!a) throw new Error("论点不存在");
+      if (a.author_user_id !== me.id) throw new Error("仅允许修改或删除本人账号提交的道理");
+      if (method === "PUT") { const before = { ...a }; Object.assign(a, body); await appendLocalHistory(v, "dispute_argument", argId, "dispute", did, "update", me, `修改道理：${a.title}`, before, a); saveVault(v); return { ok: true }; }
+      if (method === "DELETE") { const before = { ...a }; v.dispute_arguments = v.dispute_arguments.filter((x) => x.id !== argId); await appendLocalHistory(v, "dispute_argument", argId, "dispute", did, "delete", me, `删除道理：${before.title}`, before, null); saveVault(v); return { ok: true }; }
+    }
+    const adjMatch = cleanPath.match(/^\/api\/disputes\/(\d+)\/adjudicate$/);
+    if (adjMatch && method === "POST") {
+      const did = Number(adjMatch[1]);
+      const d = v.disputes.find((x) => x.id === did);
+      if (!d) throw new Error("争议不存在");
+      const args = v.dispute_arguments.filter((a) => a.dispute_id === did);
+      if (!args.length) throw new Error("请至少提交一条道理后再裁决");
+      const refs = v.dispute_reflections.filter((f) => f.dispute_id === did);
+      const reqEng = body?.engine || "auto";
+      const hasLlm = Boolean((v.settings.ai_base_url || "").trim() && (v.settings.ai_api_key || "").trim());
+      let out;
+      if (reqEng === "llm") {
+        out = await callLocalLlm(v, d, args, refs);
+      } else if (reqEng === "auto" && hasLlm) {
+        try { out = await callLocalLlm(v, d, args, refs); } catch { out = runLocalBoundaryEngine(d, args); }
+      } else {
+        out = runLocalBoundaryEngine(d, args);
+      }
+      const nextRound = v.dispute_rulings.filter((r) => r.dispute_id === did).reduce((m, r) => Math.max(m, r.round_no), 0) + 1;
+      const ruling = { id: ++v.nextId, dispute_id: did, round_no: nextRound, ...out, created_at: new Date().toISOString() };
+      v.dispute_rulings.unshift(ruling);
+      if (d.status === "open") d.status = "ruled";
+      await appendLocalHistory(v, "dispute_ruling", ruling.id, "dispute", did, "adjudicate", me, `第${nextRound}轮AI裁决：${ruling.ratio_side_a}%:${ruling.ratio_side_b}%`, null, ruling);
+      saveVault(v);
+      return { ok: true, ruling };
+    }
+    const refPostMatch = cleanPath.match(/^\/api\/disputes\/(\d+)\/reflections$/);
+    if (refPostMatch && method === "POST") {
+      const did = Number(refPostMatch[1]);
+      const id = ++v.nextId;
+      const rec = { id, dispute_id: did, author_user_id: me.id, author_name: me.display_name, party_side: me.party_side, ...body, created_at: new Date().toISOString() };
+      v.dispute_reflections.unshift(rec);
+      await appendLocalHistory(v, "dispute_reflection", id, "dispute", did, "create", me, `补充争议反思(${body.entry_type})`, null, rec);
+      saveVault(v);
+      return { ok: true, id };
+    }
+    const refDelMatch = cleanPath.match(/^\/api\/disputes\/(\d+)\/reflections\/(\d+)$/);
+    if (refDelMatch && method === "DELETE") {
+      const did = Number(refDelMatch[1]);
+      const refId = Number(refDelMatch[2]);
+      const f = v.dispute_reflections.find((x) => x.id === refId);
+      if (!f) throw new Error("记录不存在");
+      if (f.author_user_id !== me.id) throw new Error("仅允许删除本人提交的进展与反思");
+      v.dispute_reflections = v.dispute_reflections.filter((x) => x.id !== refId);
+      await appendLocalHistory(v, "dispute_reflection", refId, "dispute", did, "delete", me, `删除争议反思 #${refId}`, f, null);
+      saveVault(v);
+      return { ok: true };
+    }
+
+    // Projects & Immutable History
+    if (cleanPath === "/api/projects" && method === "GET") {
+      const items = (v.projects || []).map((p) => ({
+        ...p,
+        updates_count: (v.project_updates || []).filter((u) => u.project_id === p.id).length,
+      }));
+      return { ok: true, items };
+    }
+    if (cleanPath === "/api/projects" && method === "POST") {
+      v.projects = v.projects || [];
+      const id = ++v.nextId;
+      const now = new Date().toISOString();
+      const rec = {
+        id,
+        title: body.title,
+        category: body.category || "家庭事务",
+        status: body.status || "in_progress",
+        progress_pct: Math.max(0, Math.min(100, Number(body.progress_pct || 0))),
+        owner_name: body.owner_name || me.display_name,
+        target_date: body.target_date || "",
+        description: body.description || "",
+        created_by: me.id,
+        created_at: now,
+        updated_at: now,
+      };
+      v.projects.unshift(rec);
+      await appendLocalHistory(v, "project", id, "project", id, "create", me, `创建家庭项目：${rec.title} (${rec.progress_pct}%)`, null, rec);
+      saveVault(v);
+      return { ok: true, id };
+    }
+    const projItemMatch = cleanPath.match(/^\/api\/projects\/(\d+)$/);
+    if (projItemMatch) {
+      const pid = Number(projItemMatch[1]);
+      const p = (v.projects || []).find((x) => x.id === pid);
+      if (!p) throw new Error("家庭项目不存在");
+      if (method === "GET") {
+        const updates = (v.project_updates || [])
+          .filter((u) => u.project_id === pid)
+          .sort((a, b) => b.id - a.id)
+          .map((u) => ({ ...u, can_edit: u.author_user_id === me.id }));
+        const history = (v.immutable_history || [])
+          .filter((h) => (h.entity_type === "project" && h.entity_id === pid) || (h.parent_entity_type === "project" && h.parent_entity_id === pid))
+          .slice()
+          .reverse();
+        return { ok: true, project: p, updates, history };
+      }
+      if (method === "PUT") {
+        const before = { ...p };
+        Object.assign(p, {
+          title: body.title,
+          category: body.category || p.category,
+          status: body.status || p.status,
+          progress_pct: Math.max(0, Math.min(100, Number(body.progress_pct ?? p.progress_pct))),
+          owner_name: body.owner_name || p.owner_name,
+          target_date: body.target_date ?? p.target_date,
+          description: body.description ?? p.description,
+          updated_at: new Date().toISOString(),
+        });
+        await appendLocalHistory(v, "project", pid, "project", pid, "update", me, `修改项目内容：${p.title} (${p.progress_pct}%)`, before, p);
+        saveVault(v);
+        return { ok: true };
+      }
+    }
+    const projUpdPost = cleanPath.match(/^\/api\/projects\/(\d+)\/updates$/);
+    if (projUpdPost && method === "POST") {
+      const pid = Number(projUpdPost[1]);
+      const p = (v.projects || []).find((x) => x.id === pid);
+      if (!p) throw new Error("家庭项目不存在");
+      v.project_updates = v.project_updates || [];
+      const uid = ++v.nextId;
+      const now = new Date().toISOString();
+      const pct = Math.max(0, Math.min(100, Number(body.progress_pct_snapshot ?? p.progress_pct)));
+      const upd = {
+        id: uid,
+        project_id: pid,
+        author_user_id: me.id,
+        author_name: me.display_name,
+        party_side: me.party_side,
+        update_type: body.update_type || "progress",
+        title: body.title,
+        content: body.content,
+        progress_pct_snapshot: pct,
+        revision_no: 1,
+        created_at: now,
+        updated_at: now,
+      };
+      v.project_updates.push(upd);
+      p.progress_pct = pct;
+      p.updated_at = now;
+      await appendLocalHistory(v, "project_update", uid, "project", pid, "append_progress", me, `追加项目进展：${upd.title} (${pct}%)`, null, upd);
+      saveVault(v);
+      return { ok: true, id: uid };
+    }
+    const projUpdPut = cleanPath.match(/^\/api\/projects\/(\d+)\/updates\/(\d+)$/);
+    if (projUpdPut && method === "PUT") {
+      const pid = Number(projUpdPut[1]);
+      const uid = Number(projUpdPut[2]);
+      const p = (v.projects || []).find((x) => x.id === pid);
+      const u = (v.project_updates || []).find((x) => x.id === uid && x.project_id === pid);
+      if (!p || !u) throw new Error("进展记录不存在");
+      if (u.author_user_id !== me.id) throw new Error("仅允许修改本人提交的进展内容");
+      const before = { ...u };
+      const pct = Math.max(0, Math.min(100, Number(body.progress_pct_snapshot ?? u.progress_pct_snapshot)));
+      Object.assign(u, {
+        update_type: body.update_type || u.update_type,
+        title: body.title,
+        content: body.content,
+        progress_pct_snapshot: pct,
+        revision_no: (u.revision_no || 1) + 1,
+        updated_at: new Date().toISOString(),
+      });
+      p.progress_pct = pct;
+      p.updated_at = u.updated_at;
+      await appendLocalHistory(v, "project_update", uid, "project", pid, "edit_submission", me, `修改提交内容：${u.title} (v${u.revision_no})`, before, u);
+      saveVault(v);
+      return { ok: true, revision_no: u.revision_no };
+    }
+    if (cleanPath === "/api/history" && method === "GET") {
+      const et = params.get("entity_type") || "";
+      const q = (params.get("q") || "").trim().toLowerCase();
+      const items = (v.immutable_history || [])
+        .filter((h) => (!et || h.entity_type === et) && (!q || `${h.summary} ${h.actor_name} ${h.before_json || ""} ${h.after_json || ""}`.toLowerCase().includes(q)))
+        .slice()
+        .reverse();
+      return { ok: true, items };
+    }
+    if (cleanPath === "/api/history/verify" && method === "GET") {
+      const rows = v.immutable_history || [];
+      let expectedPrev = "GENESIS";
+      let brokenId = null;
+      for (const row of rows) {
+        if (row.prev_hash !== expectedPrev) { brokenId = row.id; break; }
+        const payload = `${row.prev_hash}|${row.entity_type}|${row.entity_id}|${row.parent_entity_type || ""}|${row.parent_entity_id ?? ""}|${row.action}|${row.actor_user_id || 0}|${row.summary}|${row.before_json || ""}|${row.after_json || ""}|${row.created_at}`;
+        const actual = await sha256Hex(payload);
+        if (actual !== row.entry_hash) { brokenId = row.id; break; }
+        expectedPrev = row.entry_hash;
+      }
+      return { ok: true, valid: brokenId === null, total_entries: rows.length, head_hash: expectedPrev, broken_id: brokenId };
+    }
+
+    // Decisions & Resources
+    if (cleanPath === "/api/decisions" && method === "GET") return { ok: true, items: v.decisions };
+    if (cleanPath === "/api/decisions" && method === "POST") {
+      const id = ++v.nextId;
+      const ws = Number((body.score_impact * 0.5 + (11 - body.score_risk) * 0.3 + body.score_urgency * 0.2).toFixed(2));
+      const rec = { id, ...body, weighted_score: ws };
+      v.decisions.unshift(rec);
+      await appendLocalHistory(v, "decision", id, null, null, "create", me, `新增决策：${body.title}`, null, rec);
+      saveVault(v);
+      return { ok: true, id, weighted_score: ws };
+    }
+    if (cleanPath.startsWith("/api/decisions/") && method === "PUT") {
+      const id = Number(cleanPath.split("/").pop());
+      const d = v.decisions.find((x) => x.id === id);
+      if (!d) throw new Error("记录不存在");
+      const before = { ...d };
+      const ws = Number((body.score_impact * 0.5 + (11 - body.score_risk) * 0.3 + body.score_urgency * 0.2).toFixed(2));
+      Object.assign(d, body, { weighted_score: ws }); await appendLocalHistory(v, "decision", id, null, null, "update", me, `更新决策：${d.title}`, before, d); saveVault(v); return { ok: true };
+    }
+    if (cleanPath.startsWith("/api/decisions/") && method === "DELETE") { const id = Number(cleanPath.split("/").pop()); const before = v.decisions.find((x) => x.id === id); v.decisions = v.decisions.filter((x) => x.id !== id); await appendLocalHistory(v, "decision", id, null, null, "delete", me, `删除决策：${before?.title || id}`, before, null); saveVault(v); return { ok: true }; }
+    if (cleanPath === "/api/resources" && method === "GET") return { ok: true, items: v.resources.map((r) => ({ ...r, days_until_expiry: daysUntil(r.expires_on), expiring_soon: (daysUntil(r.expires_on) ?? 999) <= 60 })) };
+    if (cleanPath === "/api/resources" && method === "POST") { const id = ++v.nextId; const rec = { id, ...body }; v.resources.push(rec); await appendLocalHistory(v, "resource", id, null, null, "create", me, `新增资源：${body.name}`, null, rec); saveVault(v); return { ok: true, id }; }
+    if (cleanPath.startsWith("/api/resources/") && method === "PUT") { const id = Number(cleanPath.split("/").pop()); const r = v.resources.find((x) => x.id === id); if (!r) throw new Error("记录不存在"); const before = { ...r }; Object.assign(r, body); await appendLocalHistory(v, "resource", id, null, null, "update", me, `更新资源：${r.name}`, before, r); saveVault(v); return { ok: true }; }
+    if (cleanPath.startsWith("/api/resources/") && method === "DELETE") { const id = Number(cleanPath.split("/").pop()); const before = v.resources.find((x) => x.id === id); v.resources = v.resources.filter((x) => x.id !== id); await appendLocalHistory(v, "resource", id, null, null, "delete", me, `删除资源：${before?.name || id}`, before, null); saveVault(v); return { ok: true }; }
+
+    // Settings, AI test, export/import, demo, status, logs
+    if (cleanPath === "/api/settings" && method === "GET") {
+      const configured = Boolean((v.settings.ai_api_key || "").trim());
+      return { ok: true, settings: { ...v.settings, ai_api_key: "" }, ai_api_key_configured: configured };
+    }
+    if (cleanPath === "/api/settings" && method === "PUT") {
+      if (body.family_name) { v.settings.family_name = body.family_name; v.family.name = body.family_name; }
+      if (body.fx_usd_cny) v.settings.fx_usd_cny = String(body.fx_usd_cny);
+      if (body.fx_hkd_cny) v.settings.fx_hkd_cny = String(body.fx_hkd_cny);
+      if (body.ai_base_url !== undefined) v.settings.ai_base_url = body.ai_base_url;
+      if (body.ai_api_key) v.settings.ai_api_key = body.ai_api_key;
+      if (body.ai_model) v.settings.ai_model = body.ai_model;
+      saveVault(v);
+      return { ok: true };
+    }
+    if (cleanPath === "/api/ai/test" && method === "POST") {
+      const base = (v.settings.ai_base_url || "").trim().replace(/\/+$/, "");
+      const key = (v.settings.ai_api_key || "").trim();
+      if (!base || !key) throw new Error("请先保存 AI Base URL 和 API Key");
+      const endpoint = base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
+      const r = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` }, body: JSON.stringify({ model: v.settings.ai_model || "gpt-4o-mini", max_tokens: 16, messages: [{ role: "user", content: "ping" }] }) });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return { ok: true, model: v.settings.ai_model || "gpt-4o-mini" };
+    }
+    if (cleanPath === "/api/export") {
+      const { ai_api_key: _, ...safeSettings } = v.settings;
+      return {
+        schema_version: 2, exported_at: new Date().toISOString(), app_version: VERSION,
+        settings: safeSettings, accounts: v.accounts, transactions: v.transactions, budgets: v.budgets,
+        holdings: v.holdings, investment_trades: v.investment_trades, allocation_targets: v.allocation_targets,
+        decisions: v.decisions, resources: v.resources, disputes: v.disputes, dispute_arguments: v.dispute_arguments,
+        dispute_rulings: v.dispute_rulings, dispute_reflections: v.dispute_reflections,
+        projects: v.projects || [], project_updates: v.project_updates || [], immutable_history: v.immutable_history || [],
+      };
+    }
+    if (cleanPath === "/api/import" && method === "POST") {
+      if (body.schema_version !== 1 && body.schema_version !== 2) throw new Error("不支持的备份文件版本");
+      v.settings = { ...v.settings, ...(body.settings || {}) };
+      v.accounts = body.accounts || []; v.transactions = body.transactions || []; v.budgets = body.budgets || [];
+      v.holdings = body.holdings || []; v.investment_trades = body.investment_trades || [];
+      if (body.allocation_targets?.length) v.allocation_targets = body.allocation_targets;
+      v.decisions = body.decisions || []; v.resources = body.resources || [];
+      v.disputes = body.disputes || []; v.dispute_arguments = body.dispute_arguments || [];
+      v.dispute_rulings = body.dispute_rulings || []; v.dispute_reflections = body.dispute_reflections || [];
+      v.projects = body.projects || []; v.project_updates = body.project_updates || [];
+      await appendLocalHistory(v, "system", 0, null, null, "import_backup", me, "导入 JSON 备份文件", null, { schema_version: body.schema_version });
+      saveVault(v);
+      return { ok: true };
+    }
+    if (cleanPath === "/api/demo/load" && method === "POST") {
+      if (v.accounts.length > 0) throw new Error("仅支持在空账本时加载演示数据");
+      const ym = monthStr();
+      v.accounts = [
+        { id: 1, name: "示例储蓄卡", account_type: "bank", currency: "CNY", balance_cents: 18500000, institution: "示例银行", is_liability: false, archived: false, note: "主力卡" },
+        { id: 2, name: "货币备用金", account_type: "cash", currency: "CNY", balance_cents: 9200000, institution: "示例基金", is_liability: false, archived: false, note: "应急备用金" },
+        { id: 3, name: "家庭信用卡", account_type: "credit", currency: "CNY", balance_cents: 420000, institution: "示例银行", is_liability: true, archived: false, note: "自动还款" },
+      ];
+      v.transactions = [
+        { id: 11, account_id: 1, transfer_to_account_id: null, tx_type: "income", category: "家庭薪资", amount_cents: 3250000, occurred_on: `${ym}-05`, merchant: "示例单位", note: "工资" },
+        { id: 12, account_id: 1, transfer_to_account_id: null, tx_type: "expense", category: "住房按揭", amount_cents: 860000, occurred_on: `${ym}-06`, merchant: "示例银行", note: "月供" },
+      ];
+      v.budgets = [{ id: 21, month: ym, category: "餐饮买菜", limit_cents: 500000 }];
+      v.holdings = [
+        { id: 31, symbol: "510300", name: "沪深300ETF", asset_class: "equity", market: "A-SHARE", currency: "CNY", quantity: 35000, avg_cost: 3.85, current_price: 4.12 },
+        { id: 32, symbol: "513100", name: "纳指100ETF", asset_class: "fund", market: "QDII", currency: "CNY", quantity: 42000, avg_cost: 1.32, current_price: 1.56 },
+      ];
+      v.decisions = [{ id: 41, title: "提前还贷 vs 留存指数定投", category: "大额财务", status: "pending", estimated_cost_cents: 20000000, pros: "减少利息", cons: "降低流动性", score_impact: 9, score_risk: 3, score_urgency: 6, weighted_score: 7.8, conclusion: "保留6个月备用金后再定" }];
+      const soon = new Date(Date.now() + 24 * 86400000).toISOString().slice(0, 10);
+      v.resources = [{ id: 51, name: "家用车辆商业保险", resource_type: "保单", owner_label: "家庭共有", valuation_cents: 12000000, renewal_cost_cents: 420000, expires_on: soon, location_hint: "电子归档" }];
+      v.disputes = [{ id: 61, title: "大额非计划消费是否必须提前双方确认", category: "财务规则", status: "open", summary: "单笔超3000元未沟通支出引发分歧", boundary_rules: "单笔超3000元非紧急消费需提前24小时协商确认", side_a_label: "甲方", side_b_label: "乙方", created_at: new Date().toISOString() }];
+      v.dispute_arguments = [
+        { id: 62, dispute_id: 61, author_user_id: me.id, author_name: "甲方示例", party_side: "side_a", arg_type: "bottom_line", title: "事前已约定3000元红线", content: "年初共同定下超3000元需协商规则，本次未告知消费6800元。", weight_claim: 5, created_at: new Date().toISOString() },
+        { id: 63, dispute_id: 61, author_user_id: me.id, author_name: "乙方示例", party_side: "side_b", arg_type: "emotion_need", title: "觉得被审计不自由", content: "自己有收入，不想每次消费都被盘问。", weight_claim: 3, created_at: new Date().toISOString() },
+      ];
+      v.dispute_reflections = [{ id: 64, dispute_id: 61, author_user_id: me.id, author_name: "双方复盘", party_side: "side_a", entry_type: "progress", content: "商定各自保留固定个人零花钱账户，公共账户严守3000元红线。", outcome_rating: 4, happened_on: todayStr(), created_at: new Date().toISOString() }];
+      const future = new Date(Date.now() + 45 * 86400000).toISOString().slice(0, 10);
+      const nowIso = new Date().toISOString();
+      v.projects = [
+        { id: 71, title: "家庭应急基金达标计划 (6个月支出)", category: "财务目标", status: "in_progress", progress_pct: 65, owner_name: me.display_name, target_date: future, description: "目标存够12万元货币备用金，专款专用应对突发开销。", created_by: me.id, created_at: nowIso, updated_at: nowIso },
+        { id: 72, title: "儿童房与阅读角改造项目", category: "居家建设", status: "in_progress", progress_pct: 40, owner_name: "双方协作", target_date: future, description: "定制环保书架与护眼照明，预算控制 1.5 万元内。", created_by: me.id, created_at: nowIso, updated_at: nowIso },
+      ];
+      v.project_updates = [
+        { id: 73, project_id: 71, author_user_id: me.id, author_name: me.display_name, party_side: me.party_side, update_type: "milestone", title: "完成首批资金转入", content: "货币基金已累计存满 9.2 万元，达到阶段性 65%。", progress_pct_snapshot: 65, revision_no: 1, created_at: nowIso, updated_at: nowIso },
+        { id: 74, project_id: 72, author_user_id: me.id, author_name: me.display_name, party_side: me.party_side, update_type: "progress", title: "已完成定制尺寸测量", content: "比价两家全屋定制工厂，等待确认板材环保检测报告。", progress_pct_snapshot: 40, revision_no: 1, created_at: nowIso, updated_at: nowIso },
+      ];
+      v.nextId = 150;
+      await appendLocalHistory(v, "project", 71, "project", 71, "create", me, "创建家庭项目：家庭应急基金达标计划 (65%)", null, v.projects[0]);
+      await appendLocalHistory(v, "project_update", 73, "project", 71, "append_progress", me, "追加项目进展：完成首批资金转入 (65%)", null, v.project_updates[0]);
+      saveVault(v);
+      return { ok: true };
+    }
+    if (cleanPath === "/api/status") return { ok: true, mode: "browser-local-vault", version: VERSION, counts: { accounts: v.accounts.length, transactions: v.transactions.length, holdings: v.holdings.length, projects: (v.projects || []).length, disputes: v.disputes.length, immutable_history: (v.immutable_history || []).length } };
+    if (cleanPath === "/api/logs") return { ok: true, logs: v.logs || [] };
+
+    throw new Error(`未实现的接口: ${cleanPath}`);
+  }
+
+  function computeHoldings(v) {
+    return v.holdings.map((h) => {
+      const fx = fxMult(h.currency, v.settings);
+      const mv = h.quantity * h.current_price, mvCny = mv * fx, costCny = h.quantity * h.avg_cost * fx, pnl = mvCny - costCny;
+      return { ...h, market_value: Number(mv.toFixed(2)), market_value_cny: Number(mvCny.toFixed(2)), cost_basis_cny: Number(costCny.toFixed(2)), unrealized_pnl_cny: Number(pnl.toFixed(2)), unrealized_pnl_pct: costCny > 0 ? Number(((pnl / costCny) * 100).toFixed(2)) : 0 };
+    });
+  }
+
+  function computeRebalance(v, holdings) {
+    const total = holdings.reduce((s, h) => s + h.market_value_cny, 0);
+    const byClass = {};
+    for (const h of holdings) byClass[h.asset_class] = (byClass[h.asset_class] || 0) + h.market_value_cny;
+    return v.allocation_targets.map((t) => {
+      const val = byClass[t.asset_class] || 0, actual = total > 0 ? (val / total) * 100 : 0, diff = actual - t.target_pct;
+      const status = total <= 0 ? "ok" : diff > t.tolerance_pct ? "over" : diff < -t.tolerance_pct ? "under" : "ok";
+      return { asset_class: t.asset_class, current_value_cny: Number(val.toFixed(2)), actual_pct: Number(actual.toFixed(2)), target_pct: t.target_pct, tolerance_pct: t.tolerance_pct, diff_pct: Number(diff.toFixed(2)), status, suggested_action_cny: Number(((t.target_pct / 100) * total - val).toFixed(2)) };
+    });
+  }
+
+  async function api(path, options = {}) {
+    if (state.mode === "local") return localApi(path, options);
+    const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+    if (state.remoteToken) headers.Authorization = `Bearer ${state.remoteToken}`;
+    const res = await fetch(`${state.remoteBase}${path}`, { ...options, headers });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && !path.startsWith("/api/auth/")) {
+      state.remoteToken = "";
+      showAuthGate(true, false);
+      throw new Error(data.error || "会话已过期");
+    }
+    if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+    return data;
+  }
+
+  function applyTheme(mode) {
+    const val = ["auto", "light", "dark"].includes(mode) ? mode : "auto";
+    localStorage.setItem(THEME_KEY, val);
+    if (val === "auto") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.setAttribute("data-theme", val);
+    const label = val === "auto" ? "自动" : val === "dark" ? "深色" : "浅色";
+    if ($("theme-toggle-btn")) $("theme-toggle-btn").textContent = `主题：${label}`;
+    if ($("auth-theme-btn")) $("auth-theme-btn").textContent = `主题：${label}`;
+  }
+
+  function cycleTheme() {
+    const cur = localStorage.getItem(THEME_KEY) || "auto";
+    applyTheme(cur === "auto" ? "dark" : cur === "dark" ? "light" : "auto");
+  }
+
+  function showToast(msg, isErr = false) {
+    const el = $("toast-banner");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    el.style.borderColor = isErr ? "var(--red)" : "var(--accent)";
+    el.style.background = isErr ? "var(--red-soft)" : "var(--accent-soft)";
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => el.classList.add("hidden"), 3500);
+  }
+
+  function showAuthGate(initialized, authenticated, info = {}) {
+    if (authenticated) {
+      state.user = {
+        username: info.username || "admin",
+        display_name: info.display_name || info.username || "admin",
+        party_side: info.party_side || "side_a",
+        is_admin: Boolean(info.is_admin),
+      };
+      $("auth-gate").classList.add("hidden");
+      $("app-shell").classList.remove("hidden");
+      $("current-user-label").textContent = state.user.display_name;
+      $("current-side-badge").textContent = SIDE_LABEL[state.user.party_side] || state.user.party_side;
+      $("sidebar-family-name").textContent = info.family_name || "HomeOS";
+      $("sidebar-mode-badge").textContent = state.mode === "local" ? "GitHub Pages 本地库" : `已连远程：${state.remoteBase}`;
+      $("active-origin-text").textContent = state.mode === "local" ? `${window.location.origin} (本地浏览器库)` : state.remoteBase;
+      return;
+    }
+    $("app-shell").classList.add("hidden");
+    $("auth-gate").classList.remove("hidden");
+    $("setup-panel").classList.toggle("hidden", initialized);
+    $("login-panel").classList.toggle("hidden", !initialized);
+  }
+
+  async function refreshAuthStatus() {
+    try {
+      const auth = await api("/api/auth/status");
+      if (auth.authenticated) {
+        showAuthGate(auth.initialized, true, auth);
+        await switchTab(state.tab);
+      } else {
+        showAuthGate(auth.initialized, false, auth);
+      }
+    } catch (e) {
+      showAuthGate(true, false, {});
+      $("login-error").textContent = `连接失败：${e.message}`;
+      $("login-error").classList.remove("hidden");
+    }
+  }
+
+  const TAB_META = {
+    overview: ["家庭财富总览", "实时汇总现金账户、投资组合、净资产、项目进展、争议裁决与不可篡改审计"],
+    finance: ["财务与现金流", "管理多账户余额、日常收支、预算控制与月度储蓄率"],
+    invest: ["投资与再平衡", "追踪跨市场持仓盈亏、交易成本与大类资产配置偏离"],
+    projects: ["家庭项目与进展追踪", "查看各项目当前进度、追加进展，修改本人提交内容并永久留存不可篡改快照"],
+    disputes: ["家庭争议与 AI 五步裁判", "双方独立账号举证道理，AI 分步边界裁决（严禁和稀泥），沉淀事后进展与反思"],
+    history: ["不可篡改历史账本", "全局只读审计日志：所有创建/追加/修改内容变更均有改前改后快照与 SHA-256 哈希链保护"],
+    decisions: ["家庭决策与资源", "重大事项加权评分决策矩阵，以及保单/房产/订阅到期管理"],
+    settings: ["系统设置、家庭成员与 AI 配置", "管理同家庭双账号与邀请码、大模型裁判接口、汇率及数据备份"],
+    diagnostics: ["系统调试诊断", "当前运行模式、探针与运行日志"],
+  };
+
+  async function switchTab(tab) {
+    state.tab = tab;
+    document.querySelectorAll("#main-nav .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    document.querySelectorAll(".tab-panel").forEach((p) => { const on = p.id === `tab-${tab}`; p.classList.toggle("hidden", !on); p.classList.toggle("active", on); });
+    const meta = TAB_META[tab] || ["HomeOS", ""];
+    $("page-title").textContent = meta[0];
+    $("page-subtitle").textContent = meta[1];
+    if (tab === "overview") await renderOverview();
+    if (tab === "finance") await renderFinance();
+    if (tab === "invest") await renderInvest();
+    if (tab === "projects") await renderProjectsTab();
+    if (tab === "disputes") await renderDisputesTab();
+    if (tab === "history") await renderHistoryTab();
+    if (tab === "decisions") await renderDecisionsTab();
+    if (tab === "settings") await renderSettings();
+    if (tab === "diagnostics") await renderDiagnostics();
+  }
+
+  function switchSubtab(group, subtabId) {
+    const box = $(`${group}-subtabs`);
+    box.querySelectorAll(".subtab").forEach((b) => b.classList.toggle("active", b.dataset.subtab === subtabId));
+    box.parentElement.querySelectorAll(".subtab-panel").forEach((p) => { const on = p.id === `subtab-${subtabId}`; p.classList.toggle("hidden", !on); p.classList.toggle("active", on); });
+  }
+
+  async function renderOverview() {
+    const [ov, cf] = await Promise.all([api("/api/overview"), api("/api/finance/cashflow?months=6")]);
+    const k = ov.kpis;
+    $("overview-kpis").innerHTML = [
+      ["家庭总财富(含资源估值)", `¥${fmtCents(k.total_wealth_cents)}`, "流动净资产 + 实物/保单估值"],
+      ["流动净资产", `¥${fmtCents(k.liquid_net_worth_cents)}`, `现金 ¥${fmtCents(k.cash_assets_cents)} · 负债 ¥${fmtCents(k.liabilities_cents)}`],
+      ["投资总市值", `¥${fmtCents(k.invest_assets_cents)}`, `未实现盈亏 ${k.invest_pnl_cny >= 0 ? "+" : ""}¥${fmtMoney(k.invest_pnl_cny)}`],
+      [`本月结余 (${ov.month})`, `¥${fmtCents(k.month_net_cents)}`, `项目 ${k.active_projects_count || 0} · 争议 ${k.open_disputes_count || 0} · 历史 ${k.history_count || 0}`],
+    ].map(([l, v, s]) => `<div class="kpi-card"><div class="kpi-label">${esc(l)}</div><div class="kpi-val">${esc(v)}</div><div class="kpi-sub">${esc(s)}</div></div>`).join("");
+    renderCashflowSvg($("overview-cashflow-chart"), cf.series || []);
+    renderAllocationSvg($("overview-allocation-chart"), ov.rebalance || []);
+    $("overview-decisions").innerHTML = ov.pending_decisions.length ? ov.pending_decisions.map((d) => `<div class="card" style="margin-bottom:8px;padding:10px 12px;"><div style="display:flex;justify-content:space-between;"><strong>${esc(d.title)}</strong><span class="badge warn">评分 ${d.weighted_score}</span></div><div class="muted" style="font-size:12px;">${esc(d.category)} · ¥${fmtCents(d.estimated_cost_cents)}</div></div>`).join("") : `<p class="muted">暂无待决事项，可去「设置」一键加载演示数据。</p>`;
+    $("overview-resources").innerHTML = ov.expiring_resources.length ? ov.expiring_resources.map((r) => `<div class="card" style="margin-bottom:8px;padding:10px 12px;"><div style="display:flex;justify-content:space-between;"><strong>${esc(r.name)}</strong><span class="badge warn">${r.days_until_expiry} 天后到期</span></div><div class="muted" style="font-size:12px;">${esc(r.resource_type)} · ${esc(r.expires_on)}</div></div>`).join("") : `<p class="muted">60 天内无即将到期资源。</p>`;
+  }
+
+  function renderCashflowSvg(el, series) {
+    if (!series.length) { el.innerHTML = `<span class="muted">暂无流水数据</span>`; return; }
+    const w = 420, h = 190, padL = 12, padB = 26, maxVal = Math.max(1, ...series.map((s) => Math.max(s.income_cents, s.expense_cents))), slotW = (w - padL * 2) / series.length, barW = Math.min(18, slotW * 0.34);
+    el.innerHTML = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="190">${series.map((s, i) => {
+      const x0 = padL + i * slotW + slotW * 0.16, ih = Math.round((s.income_cents / maxVal) * (h - padB - 20)), eh = Math.round((s.expense_cents / maxVal) * (h - padB - 20));
+      return `<rect x="${x0}" y="${h - padB - ih}" width="${barW}" height="${ih}" rx="3" fill="#059669"></rect><rect x="${x0 + barW + 3}" y="${h - padB - eh}" width="${barW}" height="${eh}" rx="3" fill="#dc2626"></rect><text x="${x0 + barW}" y="${h - 8}" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.7">${esc(s.month.slice(5))}</text>`;
+    }).join("")}</svg>`;
+  }
+
+  function renderAllocationSvg(el, items) {
+    const active = items.filter((i) => i.current_value_cny > 0);
+    if (!active.length) { el.innerHTML = `<span class="muted">暂无持仓资产</span>`; return; }
+    const colors = { equity: "#0f766e", fund: "#2563eb", bond: "#059669", cash: "#d97706", other: "#7c3aed" }, total = active.reduce((a, b) => a + b.current_value_cny, 0);
+    let offset = 0; const r = 56, c = 2 * Math.PI * r;
+    const segs = active.map((i) => { const dash = (i.current_value_cny / total) * c; const s = `<circle cx="80" cy="85" r="${r}" fill="none" stroke="${colors[i.asset_class] || "#64748b"}" stroke-width="22" stroke-dasharray="${dash} ${c - dash}" stroke-dashoffset="${-offset}" transform="rotate(-90 80 85)"></circle>`; offset += dash; return s; }).join("");
+    const legend = active.map((i) => `<div style="display:flex;align-items:center;gap:6px;font-size:12px;"><span style="width:10px;height:10px;border-radius:3px;background:${colors[i.asset_class] || "#64748b"};"></span><span>${esc(CLASS_LABEL[i.asset_class] || i.asset_class)}</span><strong>${i.actual_pct.toFixed(1)}%</strong></div>`).join("");
+    el.innerHTML = `<div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap;justify-content:center;"><svg viewBox="0 0 160 170" width="150" height="160">${segs}</svg><div class="stack-sm">${legend}</div></div>`;
+  }
+
+  async function renderFinance() {
+    const res = await api("/api/finance/accounts");
+    state.accounts = res.items || [];
+    const sel = $("tx-filter-account"), prev = sel.value;
+    sel.innerHTML = `<option value="">全部账户</option>` + state.accounts.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+    sel.value = prev;
+    $("accounts-grid").innerHTML = state.accounts.length ? state.accounts.map((a) => `<div class="card"><div class="card-header"><strong>${esc(a.name)}</strong><span class="badge ${a.is_liability ? "danger" : "ok"}">${esc(ACCOUNT_TYPE_LABEL[a.account_type] || a.account_type)}</span></div><div class="kpi-val ${a.is_liability ? "neg" : ""}">${a.is_liability ? "待还 " : ""}${esc(a.currency)} ${fmtCents(a.balance_cents)}</div><div class="muted" style="font-size:12px;margin:6px 0;">${esc(a.institution || "")} ${esc(a.note || "")}</div><div class="btn-group"><button class="btn btn-ghost btn-sm" onclick="window.__homeos.editAccount(${a.id})" type="button">编辑</button><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteAccount(${a.id})" type="button">删除</button></div></div>`).join("") : `<div class="card muted">暂无账户</div>`;
+    await Promise.all([loadTransactions(), loadBudgets(), loadCashflow()]);
+  }
+
+  async function loadTransactions() {
+    const p = new URLSearchParams();
+    if ($("tx-filter-month").value) p.set("month", $("tx-filter-month").value);
+    if ($("tx-filter-account").value) p.set("account_id", $("tx-filter-account").value);
+    if ($("tx-filter-type").value) p.set("tx_type", $("tx-filter-type").value);
+    if ($("tx-filter-q").value.trim()) p.set("q", $("tx-filter-q").value.trim());
+    const res = await api(`/api/finance/transactions?${p.toString()}`), tl = { income: "收入", expense: "支出", transfer: "转账" };
+    $("tx-tbody").innerHTML = (res.items || []).length ? res.items.map((t) => `<tr><td>${esc(t.occurred_on)}</td><td><span class="badge">${tl[t.tx_type] || t.tx_type}</span></td><td>${esc(t.category)}</td><td>${t.tx_type === "transfer" ? `${esc(t.account_name)} → ${esc(t.transfer_to_account_name || "")}` : esc(t.account_name)}</td><td>${esc(t.merchant || t.note || "-")}</td><td class="num ${t.tx_type === "income" ? "pos" : t.tx_type === "expense" ? "neg" : ""}">${t.tx_type === "income" ? "+" : t.tx_type === "expense" ? "-" : ""}¥${fmtCents(t.amount_cents)}</td><td><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteTx(${t.id})" type="button">删除</button></td></tr>`).join("") : `<tr><td colspan="7" class="muted">暂无流水</td></tr>`;
+  }
+
+  async function loadBudgets() {
+    const m = $("budget-month").value || monthStr(), res = await api(`/api/finance/budgets?month=${encodeURIComponent(m)}`);
+    $("budgets-list").innerHTML = (res.items || []).length ? res.items.map((b) => `<div class="card"><div class="card-header"><strong>${esc(b.category)}</strong><span class="badge ${b.over_budget ? "danger" : "ok"}">${b.usage_pct.toFixed(1)}%</span></div><div style="font-size:13px;">已用 ¥${fmtCents(b.spent_cents)} / 限额 ¥${fmtCents(b.limit_cents)}</div><div class="progress-track"><div class="progress-fill ${b.over_budget ? "over" : ""}" style="width:${Math.min(100, b.usage_pct)}%"></div></div><div style="display:flex;justify-content:space-between;"><span class="muted" style="font-size:12px;">剩余 ¥${fmtCents(b.remaining_cents)}</span><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteBudget(${b.id})" type="button">删除</button></div></div>`).join("") : `<div class="card muted">本月未设置预算</div>`;
+  }
+
+  async function loadCashflow() {
+    const res = await api("/api/finance/cashflow?months=12");
+    $("cashflow-tbody").innerHTML = (res.series || []).length ? res.series.slice().reverse().map((s) => `<tr><td>${esc(s.month)}</td><td class="num pos">¥${fmtCents(s.income_cents)}</td><td class="num neg">¥${fmtCents(s.expense_cents)}</td><td class="num ${s.net_cents >= 0 ? "pos" : "neg"}">¥${fmtCents(s.net_cents)}</td><td class="num">${s.savings_rate_pct.toFixed(1)}%</td></tr>`).join("") : `<tr><td colspan="5" class="muted">暂无现金流统计</td></tr>`;
+    $("cashflow-active-month").textContent = res.active_month || "";
+    $("cashflow-categories").innerHTML = (res.expense_categories || []).length ? res.expense_categories.map((c) => `<div style="margin-bottom:10px;"><div style="display:flex;justify-content:space-between;font-size:13px;"><span>${esc(c.category)}</span><span>¥${fmtCents(c.amount_cents)} (${c.share_pct.toFixed(1)}%)</span></div><div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, c.share_pct)}%"></div></div></div>`).join("") : `<p class="muted">当月暂无支出分类数据。</p>`;
+  }
+
+  async function renderInvest() {
+    const [sum, holdRes, tradeRes, targetRes] = await Promise.all([api("/api/invest/summary"), api("/api/invest/holdings"), api("/api/invest/trades"), api("/api/invest/targets")]);
+    state.holdings = holdRes.items || []; state.targets = targetRes.items || [];
+    $("invest-kpis").innerHTML = [
+      ["持仓总市值(CNY)", `¥${fmtMoney(sum.total_market_value_cny)}`, `${sum.holdings_count} 只标的`],
+      ["总投入成本", `¥${fmtMoney(sum.total_cost_cny)}`, `累计分红 ¥${fmtMoney(sum.total_dividends_cny)}`],
+      ["未实现盈亏", `${sum.unrealized_pnl_cny >= 0 ? "+" : ""}¥${fmtMoney(sum.unrealized_pnl_cny)}`, `收益率 ${sum.unrealized_pnl_pct.toFixed(2)}%`],
+      ["前五大集中度", `${sum.top5_concentration_pct.toFixed(1)}%`, "分散度参考"],
+    ].map(([l, v, s]) => `<div class="kpi-card"><div class="kpi-label">${esc(l)}</div><div class="kpi-val">${esc(v)}</div><div class="kpi-sub">${esc(s)}</div></div>`).join("");
+    $("holdings-tbody").innerHTML = state.holdings.length ? state.holdings.map((h) => `<tr><td><strong>${esc(h.symbol)}</strong> ${esc(h.name)}</td><td><span class="badge">${esc(CLASS_LABEL[h.asset_class] || h.asset_class)}</span></td><td>${esc(h.market)} / ${esc(h.currency)}</td><td class="num">${h.quantity}</td><td class="num">${fmtMoney(h.avg_cost)}</td><td class="num">${fmtMoney(h.current_price)}</td><td class="num">¥${fmtMoney(h.market_value_cny)}</td><td class="num ${h.unrealized_pnl_cny >= 0 ? "pos" : "neg"}">${h.unrealized_pnl_cny >= 0 ? "+" : ""}¥${fmtMoney(h.unrealized_pnl_cny)}</td><td><button class="btn btn-ghost btn-sm" onclick="window.__homeos.editHolding(${h.id})" type="button">编辑</button> <button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteHolding(${h.id})" type="button">删除</button></td></tr>`).join("") : `<tr><td colspan="9" class="muted">暂无持仓</td></tr>`;
+    const sl = { buy: "买入", sell: "卖出", dividend: "分红" };
+    $("trades-tbody").innerHTML = (tradeRes.items || []).length ? tradeRes.items.map((t) => `<tr><td>${esc(t.traded_on)}</td><td>${esc(t.symbol)} ${esc(t.holding_name)}</td><td><span class="badge">${sl[t.side] || t.side}</span></td><td class="num">${t.quantity}</td><td class="num">${fmtMoney(t.price)}</td><td class="num">${fmtMoney(t.fee)}</td><td class="num">${fmtMoney(t.total_amount)}</td><td>${esc(t.note || "-")}</td><td><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteTrade(${t.id})" type="button">删除</button></td></tr>`).join("") : `<tr><td colspan="9" class="muted">暂无交易记录</td></tr>`;
+    const sm = { ok: `<span class="badge ok">均衡</span>`, over: `<span class="badge danger">超配</span>`, under: `<span class="badge warn">低配</span>` };
+    $("rebalance-tbody").innerHTML = (sum.rebalance || []).map((r) => `<tr><td>${esc(CLASS_LABEL[r.asset_class] || r.asset_class)}</td><td class="num">¥${fmtMoney(r.current_value_cny)}</td><td class="num">${r.actual_pct.toFixed(1)}%</td><td class="num">${r.target_pct.toFixed(1)}%</td><td class="num">${r.diff_pct >= 0 ? "+" : ""}${r.diff_pct.toFixed(1)}%</td><td>${sm[r.status] || r.status}</td><td class="num">${r.suggested_action_cny >= 0 ? `+¥${fmtMoney(r.suggested_action_cny)}` : `-¥${fmtMoney(Math.abs(r.suggested_action_cny))}`}</td></tr>`).join("");
+    $("targets-editor").innerHTML = state.targets.map((t) => `<div class="field-row" data-target-class="${esc(t.asset_class)}"><label>${esc(CLASS_LABEL[t.asset_class] || t.asset_class)}</label><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;"><input class="target-pct-input" type="number" step="0.5" value="${t.target_pct}" /><input class="target-tol-input" type="number" step="0.5" value="${t.tolerance_pct}" /></div></div>`).join("");
+  }
+
+  async function renderDisputesTab() {
+    const res = await api("/api/disputes");
+    state.disputes = res.items || [];
+    if (!state.disputes.length) {
+      state.activeDisputeId = null;
+      $("dispute-list").innerHTML = `<div class="card muted">暂无争议事项</div>`;
+      $("dispute-detail-pane").innerHTML = `<div class="card muted">点击右上角发起新争议事项，或去设置加载演示数据。</div>`;
+      return;
+    }
+    if (!state.activeDisputeId || !state.disputes.some((d) => d.id === state.activeDisputeId)) state.activeDisputeId = state.disputes[0].id;
+    const stM = { open: ["待裁决", "warn"], ruled: ["已裁决跟踪", "ok"], resolved: ["已解决", "ok"], archived: ["归档", ""] };
+    $("dispute-list").innerHTML = state.disputes.map((d) => {
+      const [stT, stC] = stM[d.status] || [d.status, ""];
+      const rt = d.latest_ruling ? `${d.latest_ruling.ratio_side_a}% : ${d.latest_ruling.ratio_side_b}%` : "未裁决";
+      return `<button class="dispute-item ${d.id === state.activeDisputeId ? "active" : ""}" onclick="window.__homeos.selectDispute(${d.id})" type="button"><div style="display:flex;justify-content:space-between;"><strong>${esc(d.title)}</strong><span class="badge ${stC}">${stT}</span></div><div class="muted" style="font-size:12px;">${esc(d.side_a_label)}(${d.side_a_count}) vs ${esc(d.side_b_label)}(${d.side_b_count}) · ${rt}</div></button>`;
+    }).join("");
+    await loadDisputeDetail(state.activeDisputeId);
+  }
+
+  async function loadDisputeDetail(id) {
+    const res = await api(`/api/disputes/${id}`);
+    state.activeDisputeDetail = res;
+    const d = res.dispute, args = res.arguments || [], rulings = res.rulings || [], refs = res.reflections || [];
+    if (state.activeRulingIdx >= rulings.length) state.activeRulingIdx = 0;
+    const renderArgs = (list) => list.length ? list.map((a) => `<div class="arg-card"><div style="display:flex;justify-content:space-between;"><strong>${esc(a.title)}</strong><span class="badge">${esc(ARG_TYPE_LABEL[a.arg_type] || a.arg_type)} · 权重${a.weight_claim}</span></div><div style="font-size:13px;margin:6px 0;">${esc(a.content)}</div><div style="display:flex;justify-content:space-between;font-size:11px;" class="muted"><span>提出：${esc(a.author_name)}</span>${a.can_edit ? `<div class="btn-group"><button class="btn btn-ghost btn-sm" onclick="window.__homeos.editArg(${a.id})" type="button">编辑</button><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteArg(${a.id})" type="button">删除</button></div>` : `<span>（对方陈述只读）</span>`}</div></div>`).join("") : `<div class="muted" style="font-size:13px;">暂未提交道理</div>`;
+    const r = rulings[state.activeRulingIdx] || null;
+    const vb = { accepted: `<span class="badge ok">采信</span>`, partial: `<span class="badge warn">部分采信</span>`, rejected: `<span class="badge danger">驳回</span>` };
+    const cb = { compliant: `<span class="badge ok">合规</span>`, tense: `<span class="badge warn">紧绷</span>`, breached: `<span class="badge danger">越界</span>` };
+    const rHtml = r ? `
+      <div class="muted" style="font-size:12px;margin-bottom:8px;">第 ${r.round_no} 轮 · ${esc(r.engine)} (${esc(r.model_name)})</div>
+      <div class="step-box"><div class="step-title">第 1 步 · 事实与情绪剥离</div><div style="font-size:12px;"><strong>分歧：</strong>${esc(r.step1_facts_emotions.core_conflict)}</div><div style="font-size:12px;"><strong>${esc(d.side_a_label)}事实：</strong>${esc((r.step1_facts_emotions.side_a_facts || []).join("；") || "无")}</div><div style="font-size:12px;"><strong>${esc(d.side_b_label)}事实：</strong>${esc((r.step1_facts_emotions.side_b_facts || []).join("；") || "无")}</div><div style="font-size:12px;color:var(--gold);"><strong>情绪/待举证：</strong>${esc((r.step1_facts_emotions.emotional_or_unverified || []).join("；") || "无")}</div></div>
+      <div class="step-box"><div class="step-title">第 2 步 · 边界规则逐项核验</div>${(r.step2_boundary_checks || []).map((c) => `<div style="font-size:12px;margin-bottom:4px;">${cb[c.status] || c.status} <strong>${esc(c.dimension)}</strong> — ${esc(c.detail)}</div>`).join("")}</div>
+      <div class="step-box"><div class="step-title">第 3 步 · 逐条道理采信与驳回</div><div class="table-wrap"><table class="data-table"><thead><tr><th>归属</th><th>论点</th><th>判定</th><th>理由</th></tr></thead><tbody>${(r.step3_point_rulings || []).map((p) => `<tr><td>${esc(p.party_side === "side_a" ? d.side_a_label : d.side_b_label)}</td><td>${esc(p.title)}</td><td>${vb[p.verdict] || p.verdict}</td><td style="white-space:normal;">${esc(p.reason)}</td></tr>`).join("")}</tbody></table></div></div>
+      <div class="step-box" style="border-color:var(--accent);"><div class="step-title">第 4 步 · 非对称裁决与反和稀泥结论（主支持：${esc(r.primary_supported_side === "side_a" ? d.side_a_label : d.side_b_label)}）</div><div class="ratio-bar"><div class="ratio-a" style="width:${r.ratio_side_a}%">${esc(d.side_a_label)} ${r.ratio_side_a}%</div><div class="ratio-b" style="width:${r.ratio_side_b}%">${esc(d.side_b_label)} ${r.ratio_side_b}%</div></div><div style="font-size:13px;font-weight:600;">${esc(r.decisive_verdict)}</div><div class="muted" style="font-size:12px;margin-top:4px;">${esc(r.anti_fence_sitting_note)}</div></div>
+      <div class="step-box"><div class="step-title">第 5 步 · 可执行动作与复盘日（${esc(r.review_date)}）</div><div style="font-size:12px;"><strong>${esc(d.side_a_label)}：</strong>${esc((r.action_items.side_a_actions || []).join("；"))}</div><div style="font-size:12px;"><strong>${esc(d.side_b_label)}：</strong>${esc((r.action_items.side_b_actions || []).join("；"))}</div><div style="font-size:12px;"><strong>规则沉淀：</strong>${esc(r.action_items.shared_rule_update)}</div></div>
+    ` : `<div class="muted">点击「发起 AI 分步裁决」生成五步边界裁决书。</div>`;
+
+    const refHtml = refs.length ? refs.map((f) => `<div class="arg-card"><div style="display:flex;justify-content:space-between;"><div><span class="badge ok">${esc(REFL_TYPE_LABEL[f.entry_type] || f.entry_type)}</span> <strong>${esc(f.author_name)}</strong></div><span class="muted" style="font-size:12px;">${esc(f.happened_on)} · 评分${f.outcome_rating}/5</span></div><div style="font-size:13px;margin:6px 0;">${esc(f.content)}</div>${f.can_delete ? `<button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteReflection(${f.id})" type="button">删除</button>` : ""}</div>`).join("") : `<div class="muted">尚无事后进展或反思记录。</div>`;
+
+    $("dispute-detail-pane").innerHTML = `
+      <div class="card"><div class="card-header"><div><h3 style="margin:0;">${esc(d.title)}</h3><div class="muted" style="font-size:12px;">${esc(d.category)} · 当前身份：${esc(state.user.display_name)} (${esc(SIDE_LABEL[state.user.party_side] || state.user.party_side)})</div></div><div class="btn-group"><button class="btn btn-secondary btn-sm" onclick="window.__homeos.editDispute()" type="button">编辑</button><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteDispute(${d.id})" type="button">删除</button></div></div><div style="font-size:13px;margin-bottom:6px;">${esc(d.summary || "")}</div><div class="notice" style="font-size:12px;"><strong>预设边界：</strong>${esc(d.boundary_rules || "尚未设定")}</div></div>
+      <div class="card"><div class="card-header"><h3>双方道理与证据陈列</h3><button class="btn btn-primary btn-sm" onclick="window.__homeos.openArgModal(null)" type="button">+ 添加我的道理</button></div><div class="two-col-grid" style="margin-bottom:0;"><div><h4 style="margin:0 0 8px;color:var(--accent);">${esc(d.side_a_label)}</h4>${renderArgs(args.filter((a) => a.party_side === "side_a"))}</div><div><h4 style="margin:0 0 8px;color:var(--gold);">${esc(d.side_b_label)}</h4>${renderArgs(args.filter((a) => a.party_side === "side_b"))}</div></div></div>
+      <div class="card"><div class="card-header"><h3>AI 五步边界裁决</h3><div class="btn-group"><select id="ai-engine-select" style="width:auto;"><option value="auto">智能引擎(已配AI优先)</option><option value="llm">外部大模型 AI</option><option value="rules">内置五步规则引擎</option></select><button class="btn btn-primary btn-sm" onclick="window.__homeos.runAdjudicate()" type="button">发起 AI 分步裁决</button></div></div>${rHtml}</div>
+      <div class="card"><div class="card-header"><h3>事后进展追踪与复盘反思</h3><button class="btn btn-secondary btn-sm" onclick="window.__homeos.openReflectionModal()" type="button">+ 补充进展 / 反思</button></div>${refHtml}</div>
+    `;
+  }
+
+  const PROJ_STATUS_LABEL = {
+    planning: ["规划中", "warn"],
+    in_progress: ["进行中", "ok"],
+    paused: ["暂停", "danger"],
+    completed: ["已完成", "ok"],
+    archived: ["已归档", ""],
+  };
+  const UPD_TYPE_LABEL = { progress: "常规进展", milestone: "重要里程碑", blocker: "阻碍/风险", note: "备忘补充" };
+
+  async function renderProjectsTab() {
+    const res = await api("/api/projects");
+    state.projects = res.items || [];
+    if (!state.projects.length) {
+      state.activeProjectId = null;
+      $("project-list").innerHTML = `<div class="card muted">暂无家庭项目，点击右上角「新建家庭项目」。</div>`;
+      $("project-detail-pane").innerHTML = `<div class="card muted">创建家庭项目后，可随时追加进展、修改本人提交内容，同时完整保留不可篡改历史。</div>`;
+      return;
+    }
+    if (!state.activeProjectId || !state.projects.some((p) => p.id === state.activeProjectId)) {
+      state.activeProjectId = state.projects[0].id;
+    }
+    $("project-list").innerHTML = state.projects
+      .map((p) => {
+        const [stTxt, stCls] = PROJ_STATUS_LABEL[p.status] || [p.status, ""];
+        return `<button class="dispute-item ${p.id === state.activeProjectId ? "active" : ""}" onclick="window.__homeos.selectProject(${p.id})" type="button">
+          <div style="display:flex;justify-content:space-between;gap:6px;margin-bottom:4px;">
+            <strong>${esc(p.title)}</strong>
+            <span class="badge ${stCls}">${stTxt}</span>
+          </div>
+          <div class="progress-track" style="margin:6px 0;"><div class="progress-fill" style="width:${Math.min(100, p.progress_pct)}%"></div></div>
+          <div class="muted" style="font-size:11px;">${esc(p.category)} · 进度 ${p.progress_pct}% · 进展 ${p.updates_count} 条</div>
+        </button>`;
+      })
+      .join("");
+    await loadProjectDetail(state.activeProjectId);
+  }
+
+  async function loadProjectDetail(projectId) {
+    const res = await api(`/api/projects/${projectId}`);
+    state.activeProjectDetail = res;
+    const p = res.project;
+    const updates = res.updates || [];
+    const history = res.history || [];
+    const [stTxt, stCls] = PROJ_STATUS_LABEL[p.status] || [p.status, ""];
+
+    const updHtml = updates.length
+      ? updates
+          .map(
+            (u) => `<div class="arg-card">
+              <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;">
+                <div>
+                  <span class="badge ok">${esc(UPD_TYPE_LABEL[u.update_type] || u.update_type)}</span>
+                  <strong>${esc(u.title)}</strong>
+                  <span class="badge">v${u.revision_no}</span>
+                </div>
+                <span class="badge">${u.progress_pct_snapshot}%</span>
+              </div>
+              <div style="font-size:13px;margin:6px 0;">${esc(u.content)}</div>
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;" class="muted">
+                <span>${esc(u.author_name)} (${esc(SIDE_LABEL[u.party_side] || u.party_side)}) · 更新于 ${esc(u.updated_at.slice(0, 19).replace("T", " "))}</span>
+                ${u.can_edit ? `<button class="btn btn-ghost btn-sm" onclick="window.__homeos.openProjectUpdateModal(${u.id})" type="button">修改提交内容</button>` : `<span>（他人提交只读）</span>`}
+              </div>
+            </div>`
+          )
+          .join("")
+      : `<div class="muted">暂无进展记录，点击「追加进展」开始追踪。</div>`;
+
+    const histHtml = history.length
+      ? history
+          .map(
+            (h) => `<div class="step-box" style="margin-bottom:6px;">
+              <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;">
+                <div><span class="badge">${esc(h.action)}</span> <strong>${esc(h.summary)}</strong></div>
+                <span class="muted">${esc(h.created_at.slice(0, 19).replace("T", " "))}</span>
+              </div>
+              <div class="muted" style="font-size:11px;margin-top:3px;">操作人：${esc(h.actor_name)} · Hash: <code>${esc(h.entry_hash.slice(0, 16))}...</code></div>
+              ${h.before_json ? `<div style="font-size:11px;margin-top:4px;color:var(--gold);"><strong>改前：</strong><code>${esc(h.before_json)}</code></div>` : ""}
+              ${h.after_json ? `<div style="font-size:11px;margin-top:2px;color:var(--green);"><strong>改后：</strong><code>${esc(h.after_json)}</code></div>` : ""}
+            </div>`
+          )
+          .join("")
+      : `<div class="muted">暂无历史记录</div>`;
+
+    $("project-detail-pane").innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 style="margin:0;">${esc(p.title)}</h3>
+            <div class="muted" style="font-size:12px;margin-top:3px;">${esc(p.category)} · 负责人：${esc(p.owner_name)} · 目标日：${esc(p.target_date || "未设")}</div>
+          </div>
+          <div class="btn-group">
+            <span class="badge ${stCls}">${stTxt} (${p.progress_pct}%)</span>
+            <button class="btn btn-secondary btn-sm" onclick="window.__homeos.openProjectModal(true)" type="button">编辑项目内容</button>
+          </div>
+        </div>
+        <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, p.progress_pct)}%"></div></div>
+        <div style="font-size:13px;margin-top:6px;">${esc(p.description || "暂无详细说明")}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>项目进展与提交内容（本人条目可修订）</h3>
+          <button class="btn btn-primary btn-sm" onclick="window.__homeos.openProjectUpdateModal(null)" type="button">+ 追加进展</button>
+        </div>
+        ${updHtml}
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>本项目不可篡改历史记录（只读防删除防篡改）</h3>
+          <span class="badge ok">SHA-256 哈希链保护</span>
+        </div>
+        ${histHtml}
+      </div>
+    `;
+  }
+
+  function openProjectModal(isEdit = false) {
+    const existing = isEdit ? state.activeProjectDetail?.project : null;
+    openModal(existing ? "修改项目内容与进度" : "新建家庭项目",
+      `<div class="field-row"><label>项目名称</label><input id="m-pj-title" required value="${esc(existing?.title || "")}" placeholder="如：客厅儿童学习角改造" /></div>
+       <div class="field-row"><label>类别</label><input id="m-pj-cat" required value="${esc(existing?.category || "居家建设")}" /></div>
+       <div class="field-row"><label>状态</label><select id="m-pj-st">${Object.entries(PROJ_STATUS_LABEL).map(([k, [v]]) => `<option value="${k}" ${existing?.status === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>当前进度(%)</label><input id="m-pj-pct" type="number" min="0" max="100" required value="${existing?.progress_pct ?? 0}" /></div>
+       <div class="field-row"><label>负责人</label><input id="m-pj-owner" value="${esc(existing?.owner_name || state.user.display_name)}" /></div>
+       <div class="field-row"><label>目标日期</label><input id="m-pj-date" type="date" value="${esc(existing?.target_date || "")}" /></div>
+       <div class="field-row"><label>项目说明</label><textarea id="m-pj-desc" rows="3">${esc(existing?.description || "")}</textarea></div>`,
+      async () => {
+        const p = {
+          title: $("m-pj-title").value.trim(),
+          category: $("m-pj-cat").value.trim(),
+          status: $("m-pj-st").value,
+          progress_pct: Number($("m-pj-pct").value || 0),
+          owner_name: $("m-pj-owner").value.trim(),
+          target_date: $("m-pj-date").value,
+          description: $("m-pj-desc").value.trim(),
+        };
+        if (existing) {
+          await api(`/api/projects/${existing.id}`, { method: "PUT", body: JSON.stringify(p) });
+          showToast("项目已更新并记入不可篡改历史");
+        } else {
+          const r = await api("/api/projects", { method: "POST", body: JSON.stringify(p) });
+          state.activeProjectId = r.id;
+          showToast("家庭项目已创建");
+        }
+        await renderProjectsTab();
+      });
+  }
+
+  function openProjectUpdateModal(updId = null) {
+    const existing = updId ? (state.activeProjectDetail?.updates || []).find((u) => u.id === updId) : null;
+    const curPct = state.activeProjectDetail?.project?.progress_pct ?? 0;
+    openModal(existing ? "修改已提交进展（原版永久留痕）" : "追加项目进展",
+      `<div class="field-row"><label>进展类型</label><select id="m-pu-type">${Object.entries(UPD_TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${existing?.update_type === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>更新后进度(%)</label><input id="m-pu-pct" type="number" min="0" max="100" required value="${existing ? existing.progress_pct_snapshot : curPct}" /></div>
+       <div class="field-row"><label>进展标题</label><input id="m-pu-title" required value="${esc(existing?.title || "")}" placeholder="一句话概括本阶段进展" /></div>
+       <div class="field-row"><label>详细说明</label><textarea id="m-pu-content" rows="4" required placeholder="记录完成情况、金额花费或下一步安排">${esc(existing?.content || "")}</textarea></div>`,
+      async () => {
+        const p = {
+          update_type: $("m-pu-type").value,
+          progress_pct_snapshot: Number($("m-pu-pct").value || 0),
+          title: $("m-pu-title").value.trim(),
+          content: $("m-pu-content").value.trim(),
+        };
+        if (existing) {
+          await api(`/api/projects/${state.activeProjectId}/updates/${existing.id}`, { method: "PUT", body: JSON.stringify(p) });
+          showToast("进展内容已修改，改前快照已永久保留");
+        } else {
+          await api(`/api/projects/${state.activeProjectId}/updates`, { method: "POST", body: JSON.stringify(p) });
+          showToast("已追加项目进展");
+        }
+        await renderProjectsTab();
+      });
+  }
+
+  async function renderHistoryTab() {
+    const p = new URLSearchParams();
+    if ($("hist-filter-type").value) p.set("entity_type", $("hist-filter-type").value);
+    if ($("hist-filter-q").value.trim()) p.set("q", $("hist-filter-q").value.trim());
+    const res = await api(`/api/history?${p.toString()}`);
+    const items = res.items || [];
+    $("history-list").innerHTML = items.length
+      ? items
+          .map(
+            (h) => `<div class="card">
+              <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <div>
+                  <span class="badge">${esc(h.entity_type)} #${h.entity_id}</span>
+                  <span class="badge ok">${esc(h.action)}</span>
+                  <strong>${esc(h.summary)}</strong>
+                </div>
+                <span class="muted" style="font-size:12px;">${esc(h.created_at.slice(0, 19).replace("T", " "))}</span>
+              </div>
+              <div class="muted" style="font-size:11px;margin-top:6px;">
+                操作人：${esc(h.actor_name)} (${esc(SIDE_LABEL[h.actor_side] || h.actor_side)}) · Prev: <code>${esc(h.prev_hash.slice(0, 12))}</code> → Hash: <code>${esc(h.entry_hash.slice(0, 16))}</code>
+              </div>
+              ${h.before_json ? `<div style="font-size:11px;margin-top:6px;color:var(--gold);"><strong>变更前：</strong><code>${esc(h.before_json)}</code></div>` : ""}
+              ${h.after_json ? `<div style="font-size:11px;margin-top:2px;color:var(--green);"><strong>变更后：</strong><code>${esc(h.after_json)}</code></div>` : ""}
+            </div>`
+          )
+          .join("")
+      : `<div class="card muted">暂无不可篡改历史记录。</div>`;
+  }
+
+  async function renderDecisionsTab() {
+    const [dRes, rRes] = await Promise.all([api("/api/decisions"), api("/api/resources")]);
+    state.decisions = dRes.items || []; state.resources = rRes.items || [];
+    const stL = { pending: "待决策", approved: "已通过", rejected: "已否决", archived: "已归档" };
+    $("decisions-grid").innerHTML = state.decisions.length ? state.decisions.map((d) => `<div class="card"><div class="card-header"><strong>${esc(d.title)}</strong><span class="badge">${stL[d.status] || d.status}</span></div><div><span class="badge">加权分 ${d.weighted_score}</span> <span class="badge">${esc(d.category)}</span></div><div style="font-size:12px;margin:6px 0;">结论：${esc(d.conclusion || "-")}</div><div class="btn-group"><button class="btn btn-ghost btn-sm" onclick="window.__homeos.editDecision(${d.id})" type="button">编辑</button><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteDecision(${d.id})" type="button">删除</button></div></div>`).join("") : `<div class="card muted">暂无决策事项</div>`;
+    $("resources-tbody").innerHTML = state.resources.length ? state.resources.map((r) => `<tr><td><strong>${esc(r.name)}</strong></td><td>${esc(r.resource_type)}</td><td>${esc(r.owner_label)}</td><td class="num">¥${fmtCents(r.valuation_cents)}</td><td class="num">¥${fmtCents(r.renewal_cost_cents)}</td><td>${r.expires_on ? (r.expiring_soon ? `<span class="badge warn">${esc(r.expires_on)} (${r.days_until_expiry}天)</span>` : esc(r.expires_on)) : "-"}</td><td>${esc(r.location_hint || "-")}</td><td><button class="btn btn-ghost btn-sm" onclick="window.__homeos.editResource(${r.id})" type="button">编辑</button> <button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteResource(${r.id})" type="button">删除</button></td></tr>`).join("") : `<tr><td colspan="8" class="muted">暂无资源记录</td></tr>`;
+  }
+
+  async function renderSettings() {
+    const [res, fam] = await Promise.all([api("/api/settings"), api("/api/family/members")]);
+    state.settings = res.settings || {};
+    $("set-family-name").value = state.settings.family_name || "家庭财富与决策中心";
+    $("set-usd-cny").value = state.settings.fx_usd_cny || "7.20";
+    $("set-hkd-cny").value = state.settings.fx_hkd_cny || "0.92";
+    $("set-ai-url").value = state.settings.ai_base_url || "";
+    $("set-ai-key").value = "";
+    $("set-ai-model").value = state.settings.ai_model || "gpt-4o-mini";
+    $("ai-key-status-badge").textContent = res.ai_api_key_configured ? "已配置密钥" : "未配置Key(用规则引擎)";
+    $("family-invite-badge").textContent = fam.invite_code ? `邀请码：${fam.invite_code}` : "普通成员";
+    const rows = (fam.members || []).map((m) => `<tr><td>${esc(m.display_name)}</td><td><code>${esc(m.username)}</code></td><td><span class="badge">${esc(SIDE_LABEL[m.party_side] || m.party_side)}</span></td><td>${m.is_admin ? "管理员" : "成员"}</td></tr>`).join("");
+    $("family-members-box").innerHTML = `<div class="table-wrap"><table class="data-table"><thead><tr><th>称呼</th><th>账号</th><th>争议方</th><th>角色</th></tr></thead><tbody>${rows}</tbody></table></div>${state.user.is_admin ? `<div class="btn-group"><button class="btn btn-primary btn-sm" onclick="window.__homeos.openCreateMemberModal()" type="button">+ 直接为伴侣开账号</button><button class="btn btn-secondary btn-sm" onclick="window.__homeos.rotateInviteCode()" type="button">刷新邀请码</button></div>` : ""}`;
+  }
+
+  async function renderDiagnostics() {
+    const [ver, health, status, logs] = await Promise.all([api("/api/version"), api("/healthz"), api("/api/status"), api("/api/logs")]);
+    $("diag-status-pre").textContent = JSON.stringify({ healthz: health, version: ver, status }, null, 2);
+    $("diag-logs-pre").textContent = (logs.logs || []).join("\n") || "(暂无日志)";
+  }
+
+  function openModal(title, html, onSubmit) {
+    $("modal-title").textContent = title; $("modal-body").innerHTML = html; $("modal-error").classList.add("hidden");
+    $("modal-form").onsubmit = async (ev) => { ev.preventDefault(); try { await onSubmit(); $("modal-dialog").close(); } catch (e) { $("modal-error").textContent = e.message; $("modal-error").classList.remove("hidden"); } };
+    $("modal-dialog").showModal();
+  }
+
+  function openAccountModal(existing = null) {
+    openModal(existing ? "编辑账户" : "新增账户",
+      `<div class="field-row"><label>名称</label><input id="m-acc-name" required value="${esc(existing?.name || "")}" /></div>
+       <div class="field-row"><label>类型</label><select id="m-acc-type">${Object.entries(ACCOUNT_TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${existing?.account_type === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>币种</label><select id="m-acc-cur">${["CNY","USD","HKD"].map((c) => `<option value="${c}" ${existing?.currency === c ? "selected" : ""}>${c}</option>`).join("")}</select></div>
+       <div class="field-row"><label>余额(元)</label><input id="m-acc-bal" type="number" step="0.01" required value="${existing ? (existing.balance_cents / 100).toFixed(2) : "0.00"}" /></div>
+       <div class="field-row"><label>机构</label><input id="m-acc-inst" value="${esc(existing?.institution || "")}" /></div>`,
+      async () => {
+        const p = { name: $("m-acc-name").value.trim(), account_type: $("m-acc-type").value, currency: $("m-acc-cur").value, balance_cents: Math.round(Number($("m-acc-bal").value) * 100), institution: $("m-acc-inst").value.trim(), note: "" };
+        await api(existing ? `/api/finance/accounts/${existing.id}` : "/api/finance/accounts", { method: existing ? "PUT" : "POST", body: JSON.stringify(p) });
+        await renderFinance();
+      });
+  }
+
+  function openTxModal() {
+    if (!state.accounts.length) { showToast("请先新增账户", true); return; }
+    const opts = state.accounts.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+    openModal("记一笔",
+      `<div class="field-row"><label>类型</label><select id="m-tx-type"><option value="expense">支出</option><option value="income">收入</option><option value="transfer">转账</option></select></div>
+       <div class="field-row"><label>账户</label><select id="m-tx-acc">${opts}</select></div>
+       <div class="field-row hidden" id="m-tx-to-row"><label>转入账户</label><select id="m-tx-to">${opts}</select></div>
+       <div class="field-row"><label>分类</label><input id="m-tx-cat" required value="餐饮买菜" /></div>
+       <div class="field-row"><label>金额(元)</label><input id="m-tx-amt" type="number" step="0.01" min="0.01" required /></div>
+       <div class="field-row"><label>日期</label><input id="m-tx-date" type="date" required value="${todayStr()}" /></div>`,
+      async () => {
+        const t = $("m-tx-type").value;
+        await api("/api/finance/transactions", { method: "POST", body: JSON.stringify({ account_id: Number($("m-tx-acc").value), transfer_to_account_id: t === "transfer" ? Number($("m-tx-to").value) : null, tx_type: t, category: $("m-tx-cat").value.trim(), amount_cents: Math.round(Number($("m-tx-amt").value) * 100), occurred_on: $("m-tx-date").value, merchant: "", note: "" }) });
+        await renderFinance();
+      });
+    $("m-tx-type").onchange = () => $("m-tx-to-row").classList.toggle("hidden", $("m-tx-type").value !== "transfer");
+  }
+
+  function openBudgetModal() {
+    openModal("设置预算", `<div class="field-row"><label>月份</label><input id="m-bg-m" type="month" required value="${$("budget-month").value || monthStr()}" /></div><div class="field-row"><label>分类</label><input id="m-bg-c" required /></div><div class="field-row"><label>限额(元)</label><input id="m-bg-l" type="number" min="1" required value="3000" /></div>`, async () => { await api("/api/finance/budgets", { method: "POST", body: JSON.stringify({ month: $("m-bg-m").value, category: $("m-bg-c").value.trim(), limit_cents: Math.round(Number($("m-bg-l").value) * 100), note: "" }) }); await loadBudgets(); });
+  }
+
+  function openHoldingModal(existing = null) {
+    openModal(existing ? "编辑持仓" : "新增持仓", `<div class="field-row"><label>代码</label><input id="m-h-sym" required value="${esc(existing?.symbol || "")}" /></div><div class="field-row"><label>名称</label><input id="m-h-name" required value="${esc(existing?.name || "")}" /></div><div class="field-row"><label>大类</label><select id="m-h-cls">${Object.entries(CLASS_LABEL).map(([k, v]) => `<option value="${k}" ${existing?.asset_class === k ? "selected" : ""}>${v}</option>`).join("")}</select></div><div class="field-row"><label>市场</label><input id="m-h-mkt" value="${esc(existing?.market || "A-SHARE")}" /></div><div class="field-row"><label>币种</label><select id="m-h-cur">${["CNY","USD","HKD"].map((c) => `<option value="${c}" ${existing?.currency === c ? "selected" : ""}>${c}</option>`).join("")}</select></div><div class="field-row"><label>数量</label><input id="m-h-qty" type="number" step="0.0001" required value="${existing?.quantity ?? 0}" /></div><div class="field-row"><label>均价</label><input id="m-h-avg" type="number" step="0.0001" required value="${existing?.avg_cost ?? 0}" /></div><div class="field-row"><label>现价</label><input id="m-h-curp" type="number" step="0.0001" required value="${existing?.current_price ?? 0}" /></div>`, async () => {
+      const p = { symbol: $("m-h-sym").value.trim(), name: $("m-h-name").value.trim(), asset_class: $("m-h-cls").value, market: $("m-h-mkt").value.trim(), currency: $("m-h-cur").value, quantity: Number($("m-h-qty").value), avg_cost: Number($("m-h-avg").value), current_price: Number($("m-h-curp").value), note: "" };
+      await api(existing ? `/api/invest/holdings/${existing.id}` : "/api/invest/holdings", { method: existing ? "PUT" : "POST", body: JSON.stringify(p) });
+      await renderInvest();
+    });
+  }
+
+  function openTradeModal() {
+    if (!state.holdings.length) { showToast("请先新增持仓标的", true); return; }
+    const opts = state.holdings.map((h) => `<option value="${h.id}">${esc(h.symbol)} ${esc(h.name)}</option>`).join("");
+    openModal("记录交易", `<div class="field-row"><label>标的</label><select id="m-tr-h">${opts}</select></div><div class="field-row"><label>方向</label><select id="m-tr-side"><option value="buy">买入</option><option value="sell">卖出</option><option value="dividend">分红</option></select></div><div class="field-row"><label>数量</label><input id="m-tr-qty" type="number" step="0.0001" required value="100" /></div><div class="field-row"><label>价格</label><input id="m-tr-price" type="number" step="0.0001" required /></div><div class="field-row"><label>费用</label><input id="m-tr-fee" type="number" step="0.01" value="0" /></div><div class="field-row"><label>日期</label><input id="m-tr-date" type="date" required value="${todayStr()}" /></div>`, async () => {
+      await api("/api/invest/trades", { method: "POST", body: JSON.stringify({ holding_id: Number($("m-tr-h").value), side: $("m-tr-side").value, quantity: Number($("m-tr-qty").value), price: Number($("m-tr-price").value), fee: Number($("m-tr-fee").value), traded_on: $("m-tr-date").value, note: "" }) });
+      await renderInvest();
+    });
+  }
+
+  function openDisputeModal(existing = null) {
+    openModal(existing ? "编辑争议" : "发起新争议",
+      `<div class="field-row"><label>主题</label><input id="m-dp-t" required value="${esc(existing?.title || "")}" /></div>
+       <div class="field-row"><label>分类</label><input id="m-dp-c" required value="${esc(existing?.category || "财务规则")}" /></div>
+       <div class="field-row"><label>状态</label><select id="m-dp-s">${[["open","待裁决"],["ruled","已裁决"],["resolved","已解决"],["archived","已归档"]].map(([k,v]) => `<option value="${k}" ${existing?.status === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>甲方称呼</label><input id="m-dp-a" required value="${esc(existing?.side_a_label || "甲方")}" /></div>
+       <div class="field-row"><label>乙方称呼</label><input id="m-dp-b" required value="${esc(existing?.side_b_label || "乙方")}" /></div>
+       <div class="field-row"><label>背景</label><textarea id="m-dp-sum" rows="3">${esc(existing?.summary || "")}</textarea></div>
+       <div class="field-row"><label>预设边界</label><textarea id="m-dp-rules" rows="3">${esc(existing?.boundary_rules || "")}</textarea></div>`,
+      async () => {
+        const p = { title: $("m-dp-t").value.trim(), category: $("m-dp-c").value.trim(), status: $("m-dp-s").value, side_a_label: $("m-dp-a").value.trim(), side_b_label: $("m-dp-b").value.trim(), summary: $("m-dp-sum").value.trim(), boundary_rules: $("m-dp-rules").value.trim() };
+        if (existing) await api(`/api/disputes/${existing.id}`, { method: "PUT", body: JSON.stringify(p) });
+        else { const r = await api("/api/disputes", { method: "POST", body: JSON.stringify(p) }); state.activeDisputeId = r.id; }
+        await renderDisputesTab();
+      });
+  }
+
+  function openArgModal(existing = null) {
+    const canChoose = state.user.party_side === "member" && !existing;
+    openModal(existing ? "修改道理" : "添加我的道理",
+      `${canChoose ? `<div class="field-row"><label>所属方</label><select id="m-arg-side"><option value="side_a">甲方</option><option value="side_b">乙方</option></select></div>` : `<div class="notice" style="font-size:12px;">当前账号归属【${esc(SIDE_LABEL[state.user.party_side] || state.user.party_side)}】</div>`}
+       <div class="field-row"><label>类型</label><select id="m-arg-type">${Object.entries(ARG_TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${existing?.arg_type === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+       <div class="field-row"><label>标题</label><input id="m-arg-t" required value="${esc(existing?.title || "")}" /></div>
+       <div class="field-row"><label>具体依据</label><textarea id="m-arg-c" rows="4" required>${esc(existing?.content || "")}</textarea></div>
+       <div class="field-row"><label>重要度</label><input id="m-arg-w" type="number" min="1" max="5" value="${existing?.weight_claim ?? 4}" /></div>`,
+      async () => {
+        const p = { party_side: canChoose ? $("m-arg-side").value : null, arg_type: $("m-arg-type").value, title: $("m-arg-t").value.trim(), content: $("m-arg-c").value.trim(), weight_claim: Number($("m-arg-w").value || 3) };
+        await api(existing ? `/api/disputes/${state.activeDisputeId}/arguments/${existing.id}` : `/api/disputes/${state.activeDisputeId}/arguments`, { method: existing ? "PUT" : "POST", body: JSON.stringify(p) });
+        await renderDisputesTab();
+      });
+  }
+
+  function openReflectionModal() {
+    openModal("补充事后进展与反思", `<div class="field-row"><label>类型</label><select id="m-rf-t">${Object.entries(REFL_TYPE_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select></div><div class="field-row"><label>日期</label><input id="m-rf-d" type="date" required value="${todayStr()}" /></div><div class="field-row"><label>评分(1-5)</label><input id="m-rf-r" type="number" min="1" max="5" value="4" /></div><div class="field-row"><label>内容</label><textarea id="m-rf-c" rows="4" required></textarea></div>`, async () => {
+      await api(`/api/disputes/${state.activeDisputeId}/reflections`, { method: "POST", body: JSON.stringify({ entry_type: $("m-rf-t").value, happened_on: $("m-rf-d").value, outcome_rating: Number($("m-rf-r").value), content: $("m-rf-c").value.trim() }) });
+      await loadDisputeDetail(state.activeDisputeId);
+    });
+  }
+
+  function openDecisionModal(existing = null) {
+    openModal(existing ? "编辑决策" : "新建决策", `<div class="field-row"><label>主题</label><input id="m-d-t" required value="${esc(existing?.title || "")}" /></div><div class="field-row"><label>分类</label><input id="m-d-c" required value="${esc(existing?.category || "大额财务")}" /></div><div class="field-row"><label>状态</label><select id="m-d-s">${[["pending","待决策"],["approved","已通过"],["rejected","已否决"],["archived","已归档"]].map(([k,v]) => `<option value="${k}" ${existing?.status === k ? "selected" : ""}>${v}</option>`).join("")}</select></div><div class="field-row"><label>预算(元)</label><input id="m-d-cost" type="number" value="${existing ? (existing.estimated_cost_cents / 100).toFixed(0) : 0}" /></div><div class="field-row"><label>影响(1-10)</label><input id="m-d-imp" type="number" min="1" max="10" value="${existing?.score_impact ?? 7}" /></div><div class="field-row"><label>风险(1-10)</label><input id="m-d-rsk" type="number" min="1" max="10" value="${existing?.score_risk ?? 4}" /></div><div class="field-row"><label>紧迫(1-10)</label><input id="m-d-urg" type="number" min="1" max="10" value="${existing?.score_urgency ?? 6}" /></div><div class="field-row"><label>结论</label><input id="m-d-con" value="${esc(existing?.conclusion || "")}" /></div>`, async () => {
+      const p = { title: $("m-d-t").value.trim(), category: $("m-d-c").value.trim(), status: $("m-d-s").value, estimated_cost_cents: Math.round(Number($("m-d-cost").value) * 100), score_impact: Number($("m-d-imp").value), score_risk: Number($("m-d-rsk").value), score_urgency: Number($("m-d-urg").value), pros: "", cons: "", conclusion: $("m-d-con").value.trim(), review_date: "" };
+      await api(existing ? `/api/decisions/${existing.id}` : "/api/decisions", { method: existing ? "PUT" : "POST", body: JSON.stringify(p) });
+      await renderDecisionsTab();
+    });
+  }
+
+  function openResourceModal(existing = null) {
+    openModal(existing ? "编辑资源" : "登记资源", `<div class="field-row"><label>名称</label><input id="m-r-n" required value="${esc(existing?.name || "")}" /></div><div class="field-row"><label>类别</label><input id="m-r-t" required value="${esc(existing?.resource_type || "保单")}" /></div><div class="field-row"><label>归属</label><input id="m-r-o" value="${esc(existing?.owner_label || "家庭共有")}" /></div><div class="field-row"><label>估值(元)</label><input id="m-r-v" type="number" value="${existing ? (existing.valuation_cents / 100).toFixed(0) : 0}" /></div><div class="field-row"><label>续费(元)</label><input id="m-r-ren" type="number" value="${existing ? (existing.renewal_cost_cents / 100).toFixed(0) : 0}" /></div><div class="field-row"><label>到期日</label><input id="m-r-exp" type="date" value="${esc(existing?.expires_on || "")}" /></div><div class="field-row"><label>位置</label><input id="m-r-loc" value="${esc(existing?.location_hint || "")}" /></div>`, async () => {
+      const p = { name: $("m-r-n").value.trim(), resource_type: $("m-r-t").value.trim(), owner_label: $("m-r-o").value.trim(), valuation_cents: Math.round(Number($("m-r-v").value) * 100), renewal_cost_cents: Math.round(Number($("m-r-ren").value) * 100), expires_on: $("m-r-exp").value, location_hint: $("m-r-loc").value.trim(), note: "" };
+      await api(existing ? `/api/resources/${existing.id}` : "/api/resources", { method: existing ? "PUT" : "POST", body: JSON.stringify(p) });
+      await renderDecisionsTab();
+    });
+  }
+
+  window.__homeos = {
+    editAccount: (id) => openAccountModal(state.accounts.find((a) => a.id === id)),
+    deleteAccount: async (id) => { try { await api(`/api/finance/accounts/${id}`, { method: "DELETE" }); await renderFinance(); } catch (e) { showToast(e.message, true); } },
+    deleteTx: async (id) => { try { await api(`/api/finance/transactions/${id}`, { method: "DELETE" }); await renderFinance(); } catch (e) { showToast(e.message, true); } },
+    deleteBudget: async (id) => { try { await api(`/api/finance/budgets/${id}`, { method: "DELETE" }); await loadBudgets(); } catch (e) { showToast(e.message, true); } },
+    editHolding: (id) => openHoldingModal(state.holdings.find((h) => h.id === id)),
+    deleteHolding: async (id) => { try { await api(`/api/invest/holdings/${id}`, { method: "DELETE" }); await renderInvest(); } catch (e) { showToast(e.message, true); } },
+    deleteTrade: async (id) => { try { await api(`/api/invest/trades/${id}`, { method: "DELETE" }); await renderInvest(); } catch (e) { showToast(e.message, true); } },
+    editDecision: (id) => openDecisionModal(state.decisions.find((d) => d.id === id)),
+    deleteDecision: async (id) => { try { await api(`/api/decisions/${id}`, { method: "DELETE" }); await renderDecisionsTab(); } catch (e) { showToast(e.message, true); } },
+    editResource: (id) => openResourceModal(state.resources.find((r) => r.id === id)),
+    deleteResource: async (id) => { try { await api(`/api/resources/${id}`, { method: "DELETE" }); await renderDecisionsTab(); } catch (e) { showToast(e.message, true); } },
+    selectDispute: (id) => { state.activeDisputeId = id; state.activeRulingIdx = 0; renderDisputesTab(); },
+    editDispute: () => openDisputeModal(state.activeDisputeDetail?.dispute),
+    deleteDispute: async (id) => { try { await api(`/api/disputes/${id}`, { method: "DELETE" }); state.activeDisputeId = null; await renderDisputesTab(); } catch (e) { showToast(e.message, true); } },
+    openArgModal,
+    editArg: (argId) => openArgModal((state.activeDisputeDetail?.arguments || []).find((a) => a.id === argId)),
+    deleteArg: async (argId) => { try { await api(`/api/disputes/${state.activeDisputeId}/arguments/${argId}`, { method: "DELETE" }); await renderDisputesTab(); } catch (e) { showToast(e.message, true); } },
+    openReflectionModal,
+    selectProject: (id) => { state.activeProjectId = id; renderProjectsTab().catch((e) => showToast(e.message, true)); },
+    openProjectModal,
+    openProjectUpdateModal,
+    deleteReflection: async (refId) => { try { await api(`/api/disputes/${state.activeDisputeId}/reflections/${refId}`, { method: "DELETE" }); await loadDisputeDetail(state.activeDisputeId); } catch (e) { showToast(e.message, true); } },
+    runAdjudicate: async () => { try { await api(`/api/disputes/${state.activeDisputeId}/adjudicate`, { method: "POST", body: JSON.stringify({ engine: $("ai-engine-select")?.value || "auto" }) }); showToast("裁决书已生成"); await renderDisputesTab(); } catch (e) { showToast(e.message, true); } },
+    openCreateMemberModal: () => openModal("开设伴侣独立账号", `<div class="field-row"><label>账号名</label><input id="m-mem-u" required minlength="2" /></div><div class="field-row"><label>称呼</label><input id="m-mem-d" required /></div><div class="field-row"><label>争议方</label><select id="m-mem-s"><option value="side_b">乙方</option><option value="side_a">甲方</option><option value="member">成员</option></select></div><div class="field-row"><label>密码</label><input id="m-mem-p" type="password" required minlength="6" /></div>`, async () => { await api("/api/family/members", { method: "POST", body: JSON.stringify({ username: $("m-mem-u").value.trim(), display_name: $("m-mem-d").value.trim(), party_side: $("m-mem-s").value, password: $("m-mem-p").value }) }); showToast("账号已创建"); await renderSettings(); }),
+    rotateInviteCode: async () => { try { const r = await api("/api/family/invite-code/rotate", { method: "POST" }); showToast(`新邀请码：${r.invite_code}`); await renderSettings(); } catch (e) { showToast(e.message, true); } },
+  };
+
+  function bindEvents() {
+    $("auth-theme-btn").onclick = cycleTheme; $("theme-toggle-btn").onclick = cycleTheme;
+    $("run-mode-select").onchange = () => { state.mode = $("run-mode-select").value; $("remote-url-row").classList.toggle("hidden", state.mode !== "remote"); if (state.mode === "local") refreshAuthStatus(); };
+    $("remote-base-url").onchange = () => { state.remoteBase = $("remote-base-url").value.trim().replace(/\/+$/, ""); localStorage.setItem(REMOTE_CFG_KEY, JSON.stringify({ mode: state.mode, remoteBase: state.remoteBase })); if (state.mode === "remote" && state.remoteBase) refreshAuthStatus(); };
+
+    document.querySelectorAll("#auth-mode-tabs .subtab").forEach((btn) => {
+      btn.onclick = () => {
+        const m = btn.dataset.authMode;
+        document.querySelectorAll("#auth-mode-tabs .subtab").forEach((b) => b.classList.toggle("active", b === btn));
+        $("login-form").classList.toggle("hidden", m !== "login");
+        $("join-form").classList.toggle("hidden", m !== "join");
+      };
+    });
+
+    $("setup-form").onsubmit = async (ev) => {
+      ev.preventDefault(); $("setup-error").classList.add("hidden");
+      if ($("setup-password").value !== $("setup-confirm").value) { $("setup-error").textContent = "两次密码不一致"; $("setup-error").classList.remove("hidden"); return; }
+      try {
+        if (state.mode === "remote") state.remoteBase = $("remote-base-url").value.trim().replace(/\/+$/, "");
+        const res = await api("/api/auth/setup", { method: "POST", body: JSON.stringify({ family_name: $("setup-family-name").value.trim(), username: $("setup-username").value.trim(), display_name: $("setup-display-name").value.trim(), password: $("setup-password").value }) });
+        state.remoteToken = res.token || ""; showAuthGate(true, true, res); showToast(`邀请码：${res.invite_code}`); await switchTab("overview");
+      } catch (e) { $("setup-error").textContent = e.message; $("setup-error").classList.remove("hidden"); }
+    };
+
+    $("login-form").onsubmit = async (ev) => {
+      ev.preventDefault(); $("login-error").classList.add("hidden");
+      try {
+        if (state.mode === "remote") state.remoteBase = $("remote-base-url").value.trim().replace(/\/+$/, "");
+        const res = await api("/api/auth/login", { method: "POST", body: JSON.stringify({ username: $("login-username").value.trim(), password: $("login-password").value }) });
+        $("login-password").value = ""; state.remoteToken = res.token || ""; showAuthGate(true, true, res); await switchTab("overview");
+      } catch (e) { $("login-error").textContent = e.message; $("login-error").classList.remove("hidden"); }
+    };
+
+    $("join-form").onsubmit = async (ev) => {
+      ev.preventDefault(); $("join-error").classList.add("hidden");
+      try {
+        if (state.mode === "remote") state.remoteBase = $("remote-base-url").value.trim().replace(/\/+$/, "");
+        const res = await api("/api/auth/join", { method: "POST", body: JSON.stringify({ invite_code: $("join-code").value.trim(), username: $("join-username").value.trim(), display_name: $("join-display").value.trim(), party_side: $("join-side").value, password: $("join-password").value }) });
+        $("join-password").value = ""; state.remoteToken = res.token || ""; showAuthGate(true, true, res); await switchTab("overview");
+      } catch (e) { $("join-error").textContent = e.message; $("join-error").classList.remove("hidden"); }
+    };
+
+    $("logout-btn").onclick = async () => { await api("/api/auth/logout", { method: "POST" }).catch(() => {}); state.remoteToken = ""; refreshAuthStatus(); };
+    document.querySelectorAll("#main-nav .nav-item").forEach((b) => (b.onclick = () => switchTab(b.dataset.tab).catch((e) => showToast(e.message, true))));
+    document.querySelectorAll("[data-goto]").forEach((b) => (b.onclick = () => switchTab(b.dataset.goto)));
+    ["finance", "invest", "decisions"].forEach((g) => $(`${g}-subtabs`).querySelectorAll(".subtab").forEach((b) => (b.onclick = () => switchSubtab(g, b.dataset.subtab))));
+    $("tx-filter-btn").onclick = () => loadTransactions(); $("budget-refresh-btn").onclick = () => loadBudgets();
+    $("new-account-btn").onclick = () => openAccountModal(null); $("new-tx-btn").onclick = openTxModal; $("new-budget-btn").onclick = openBudgetModal;
+    $("new-holding-btn").onclick = () => openHoldingModal(null); $("new-trade-btn").onclick = openTradeModal; $("new-trade-btn-2").onclick = openTradeModal;
+    $("new-dispute-btn").onclick = () => openDisputeModal(null); $("new-decision-btn").onclick = () => openDecisionModal(null); $("new-resource-btn").onclick = () => openResourceModal(null);
+    $("new-project-btn").onclick = () => openProjectModal(false);
+    $("hist-filter-btn").onclick = () => renderHistoryTab().catch((e) => showToast(e.message, true));
+    $("hist-verify-btn").onclick = async () => {
+      try {
+        const v = await api("/api/history/verify");
+        const badge = $("hist-verify-badge");
+        badge.textContent = v.valid ? `链完整 (${v.total_entries} 条)` : `链异常 #${v.broken_id}`;
+        badge.className = `badge ${v.valid ? "ok" : "danger"}`;
+        showToast(v.valid ? `校验通过：共 ${v.total_entries} 条不可篡改记录，哈希链完整` : "发现哈希链异常！", !v.valid);
+      } catch (e) { showToast(e.message, true); }
+    };
+    $("modal-close-btn").onclick = () => $("modal-dialog").close(); $("modal-cancel-btn").onclick = () => $("modal-dialog").close();
+
+    $("targets-form").onsubmit = async (ev) => { ev.preventDefault(); try { await api("/api/invest/targets", { method: "PUT", body: JSON.stringify({ targets: Array.from(document.querySelectorAll("#targets-editor [data-target-class]")).map((r) => ({ asset_class: r.dataset.targetClass, target_pct: Number(r.querySelector(".target-pct-input").value), tolerance_pct: Number(r.querySelector(".target-tol-input").value), note: "" })) }) }); showToast("目标已保存"); await renderInvest(); } catch (e) { $("targets-error").textContent = e.message; $("targets-error").classList.remove("hidden"); } };
+    $("settings-form").onsubmit = async (ev) => { ev.preventDefault(); try { await api("/api/settings", { method: "PUT", body: JSON.stringify({ family_name: $("set-family-name").value.trim(), fx_usd_cny: Number($("set-usd-cny").value), fx_hkd_cny: Number($("set-hkd-cny").value) }) }); $("sidebar-family-name").textContent = $("set-family-name").value.trim(); showToast("设置已保存"); } catch (e) { showToast(e.message, true); } };
+    $("ai-settings-form").onsubmit = async (ev) => { ev.preventDefault(); try { await api("/api/settings", { method: "PUT", body: JSON.stringify({ ai_base_url: $("set-ai-url").value.trim(), ai_api_key: $("set-ai-key").value.trim(), ai_model: $("set-ai-model").value.trim() }) }); showToast("AI 配置已保存"); await renderSettings(); } catch (e) { showToast(e.message, true); } };
+    $("test-ai-btn").onclick = async () => { try { const r = await api("/api/ai/test", { method: "POST" }); showToast(`AI 连通成功 (${r.model})`); } catch (e) { showToast(e.message, true); } };
+    $("password-form").onsubmit = async (ev) => { ev.preventDefault(); try { await api("/api/auth/change-password", { method: "POST", body: JSON.stringify({ old_password: $("pw-old").value, new_password: $("pw-new").value }) }); $("pw-old").value = ""; $("pw-new").value = ""; showToast("密码已更新"); } catch (e) { showToast(e.message, true); } };
+    $("export-btn").onclick = async () => { const bundle = await api("/api/export"); const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" })); a.download = `homeos-backup-${todayStr()}.json`; a.click(); };
+    $("import-file").onchange = async (ev) => { const f = ev.target.files?.[0]; if (!f) return; try { await api("/api/import", { method: "POST", body: await f.text() }); showToast("备份已导入"); await switchTab("overview"); } catch (e) { showToast(e.message, true); } finally { ev.target.value = ""; } };
+    $("demo-btn").onclick = async () => { try { await api("/api/demo/load", { method: "POST" }); showToast("演示数据已加载"); await switchTab("overview"); } catch (e) { showToast(e.message, true); } };
+    $("diag-refresh-btn").onclick = () => renderDiagnostics();
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    applyTheme(localStorage.getItem(THEME_KEY) || "auto");
+    $("tx-filter-month").value = monthStr();
+    $("budget-month").value = monthStr();
+    bindEvents();
+    refreshAuthStatus();
+  });
+})();

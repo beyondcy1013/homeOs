@@ -1,0 +1,7 @@
+{
+  "web": {
+    "port": 18610,
+    "scheme": "http",
+    "path": "/"
+  }
+}

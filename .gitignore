@@ -1,0 +1,16 @@
+/target
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+*.jks
+*.keystore
+key.properties
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+android/app/release/
+*.apk
+.DS_Store

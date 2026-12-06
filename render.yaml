@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: homeos
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: HOMEOS_BIND
+        value: 0.0.0.0:18610
+      - key: HOMEOS_DATA_DIR
+        value: /data
+      - key: HOMEOS_COOKIE_SECURE
+        value: "true"
+    disk:
+      name: homeos-data
+      mountPath: /data
+      sizeGB: 1

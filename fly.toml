@@ -1,0 +1,28 @@
+app = "homeos-family"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  HOMEOS_BIND = "0.0.0.0:18610"
+  HOMEOS_DATA_DIR = "/data"
+  HOMEOS_COOKIE_SECURE = "true"
+
+[http_service]
+  internal_port = 18610
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/healthz"
+
+[[mounts]]
+  source = "homeos_data"
+  destination = "/data"

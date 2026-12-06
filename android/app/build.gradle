@@ -1,0 +1,83 @@
+plugins {
+    id 'com.android.application'
+}
+
+def readProjectVersion = {
+    def vFile = rootProject.file("../VERSION")
+    if (vFile.exists()) {
+        return vFile.getText("UTF-8").trim()
+    }
+    return "1.26.12"
+}
+
+def computeVersionCode = { String ver ->
+    def matcher = (ver =~ /\d+/)
+    def nums = []
+    while (matcher.find()) {
+        nums << matcher.group().toInteger()
+    }
+    while (nums.size() < 3) {
+        nums << 0
+    }
+    return nums[0] * 1000000 + nums[1] * 1000 + nums[2]
+}
+
+def appVersionName = readProjectVersion()
+def appVersionCode = computeVersionCode(appVersionName)
+
+def signingProps = new Properties()
+def signingFile = file("/data/android-build/homeOs/signing/key.properties")
+if (signingFile.exists()) {
+    signingFile.withInputStream { signingProps.load(it) }
+}
+
+android {
+    namespace 'com.beyondcy.homeos'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.beyondcy.homeos"
+        minSdk 24
+        targetSdk 35
+        versionCode appVersionCode
+        versionName appVersionName
+    }
+
+    signingConfigs {
+        release {
+            def storePath = System.getenv("HOMEOS_KEYSTORE_PATH") ?: signingProps.getProperty("storeFile")
+            if (storePath) {
+                storeFile file(storePath)
+                storePassword System.getenv("HOMEOS_KEYSTORE_PASSWORD") ?: signingProps.getProperty("storePassword")
+                keyAlias System.getenv("HOMEOS_KEY_ALIAS") ?: signingProps.getProperty("keyAlias")
+                keyPassword System.getenv("HOMEOS_KEY_PASSWORD") ?: signingProps.getProperty("keyPassword")
+            }
+            v1SigningEnabled true
+            v2SigningEnabled true
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+        debug {
+            applicationIdSuffix ".debug"
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core:1.13.1'
+    testImplementation 'junit:junit:4.13.2'
+}

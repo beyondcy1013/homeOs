@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="homeos_bg">#F3F6F8</color>
+    <color name="homeos_surface">#FFFFFF</color>
+    <color name="homeos_text">#0F172A</color>
+    <color name="homeos_muted">#526277</color>
+    <color name="homeos_accent">#0F766E</color>
+</resources>
