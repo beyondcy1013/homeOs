@@ -39,6 +39,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             family_id INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
             username TEXT NOT NULL UNIQUE,
             display_name TEXT NOT NULL,
+            gender TEXT NOT NULL DEFAULT 'unspecified',
+            avatar TEXT NOT NULL DEFAULT '',
             party_side TEXT NOT NULL DEFAULT 'side_a',
             is_admin INTEGER NOT NULL DEFAULT 0,
             password_hash TEXT NOT NULL,
@@ -370,6 +372,18 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         conn,
         "family_projects",
         "reviewer_name",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "users",
+        "gender",
+        "TEXT NOT NULL DEFAULT 'unspecified'",
+    )?;
+    ensure_column(
+        conn,
+        "users",
+        "avatar",
         "TEXT NOT NULL DEFAULT ''",
     )?;
     Ok(())

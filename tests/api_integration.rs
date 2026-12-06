@@ -942,3 +942,124 @@ async fn test_multi_llm_profile_management_and_switching() {
     let (_, verify) = send_json(&app, "GET", "/api/history/verify", Some(&token), None).await;
     assert_eq!(verify["valid"], true);
 }
+
+#[tokio::test]
+async fn test_user_gender_and_avatar_profiles() {
+    let (_dir, app) = test_app();
+
+    // Unauthenticated PUT /api/auth/profile -> 401
+    let (s, _) = send_json(&app, "PUT", "/api/auth/profile", None, Some(json!({ "gender": "male" }))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // Setup admin with gender & avatar preset
+    let (s, setup) = send_json(
+        &app,
+        "POST",
+        "/api/auth/setup",
+        None,
+        Some(json!({
+            "username": "husband",
+            "display_name": "先生",
+            "gender": "male",
+            "avatar": "preset:m_tech",
+            "password": "Password123"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(setup["gender"], "male");
+    assert_eq!(setup["avatar"], "preset:m_tech");
+    let token_a = setup["token"].as_str().unwrap().to_string();
+    let invite = setup["invite_code"].as_str().unwrap().to_string();
+
+    // Partner joins with female gender and default avatar auto-selected
+    let (s, join) = send_json(
+        &app,
+        "POST",
+        "/api/auth/join",
+        None,
+        Some(json!({
+            "invite_code": invite,
+            "username": "wife",
+            "display_name": "太太",
+            "gender": "female",
+            "party_side": "side_b",
+            "password": "Password456"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(join["gender"], "female");
+    assert_eq!(join["avatar"], "preset:f_elegant");
+    let token_b = join["token"].as_str().unwrap().to_string();
+
+    // Verify /api/auth/status and /api/family/members return gender & avatar
+    let (s, st) = send_json(&app, "GET", "/api/auth/status", Some(&token_b), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(st["gender"], "female");
+    assert_eq!(st["avatar"], "preset:f_elegant");
+
+    let (s, fam) = send_json(&app, "GET", "/api/family/members", Some(&token_a), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let members = fam["members"].as_array().unwrap();
+    let husband_id = members.iter().find(|m| m["username"] == "husband").unwrap()["id"].as_i64().unwrap();
+    let wife_id = members.iter().find(|m| m["username"] == "wife").unwrap()["id"].as_i64().unwrap();
+
+    // Reject invalid gender & unsafe SVG data URI
+    let (s, _) = send_json(&app, "PUT", "/api/auth/profile", Some(&token_b), Some(json!({ "gender": "alien" }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = send_json(
+        &app,
+        "PUT",
+        "/api/auth/profile",
+        Some(&token_b),
+        Some(json!({ "avatar": "data:image/svg+xml;base64,PHN2Zz4=" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Wife updates own profile with valid JPEG data URI photo
+    let photo_uri = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/";
+    let (s, upd) = send_json(
+        &app,
+        "PUT",
+        "/api/auth/profile",
+        Some(&token_b),
+        Some(json!({ "display_name": "亲爱的太太", "gender": "female", "avatar": photo_uri })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(upd["user"]["display_name"], "亲爱的太太");
+    assert_eq!(upd["user"]["avatar"], photo_uri);
+
+    // Non-admin wife cannot edit husband's member profile -> 403
+    let (s, _) = send_json(
+        &app,
+        "PUT",
+        &format!("/api/family/members/{husband_id}"),
+        Some(&token_b),
+        Some(json!({ "display_name": "篡改" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Admin husband can update wife's preset avatar back
+    let (s, _) = send_json(
+        &app,
+        "PUT",
+        &format!("/api/family/members/{wife_id}"),
+        Some(&token_a),
+        Some(json!({ "avatar": "preset:f_bloom" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Immutable history logged user_profile updates without raw base64 and keeps SHA-256 chain valid
+    let (_, hist) = send_json(&app, "GET", "/api/history?entity_type=user_profile", Some(&token_a), None).await;
+    let raw_hist = serde_json::to_string(&hist).unwrap();
+    assert!(!raw_hist.contains("/9j/4AAQSkZJRg"));
+    assert!(raw_hist.contains("[custom_photo]"));
+
+    let (_, verify) = send_json(&app, "GET", "/api/history/verify", Some(&token_a), None).await;
+    assert_eq!(verify["valid"], true);
+}

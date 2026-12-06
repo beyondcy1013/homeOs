@@ -36,9 +36,14 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/auth/login", post(auth::auth_login))
         .route("/api/auth/logout", post(auth::auth_logout))
         .route("/api/auth/change-password", post(auth::auth_change_password))
+        .route("/api/auth/profile", put(auth::update_my_profile))
         .route(
             "/api/family/members",
             get(auth::list_family_members).post(auth::create_family_member),
+        )
+        .route(
+            "/api/family/members/:id",
+            put(auth::update_family_member),
         )
         .route(
             "/api/family/invite-code/rotate",

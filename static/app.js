@@ -3,7 +3,7 @@
   const state = {
     tab: "overview",
     subtabs: { finance: "fin-tx", invest: "inv-holdings", decisions: "dec-matrix" },
-    user: { username: "admin", display_name: "admin", party_side: "side_a", is_admin: true },
+    user: { id: 0, username: "admin", display_name: "admin", gender: "unspecified", avatar: "preset:n_star", party_side: "side_a", is_admin: true },
     accounts: [],
     holdings: [],
     decisions: [],
@@ -21,6 +21,147 @@
     settings: {},
     version: "1.26.12",
   };
+
+  const GENDER_META = {
+    male: ["男 ♂", "gender-male"],
+    female: ["女 ♀", "gender-female"],
+    other: ["其他", "gender-other"],
+    unspecified: ["保密", "gender-other"],
+  };
+
+  const AVATAR_PRESETS = [
+    { id: "preset:m_gentleman", label: "绅士蓝", g: "male", bg: ["#0284c7", "#38bdf8"], body: `<circle cx="32" cy="56" r="18" fill="#1e293b"/><path d="M26 42l6 8 6-8z" fill="#f8fafc"/><path d="M31 48h2l1 9h-4z" fill="#0ea5e9"/><circle cx="32" cy="28" r="12" fill="#fed7aa"/><path d="M20 26c0-9 6-14 12-14s12 5 12 14c-2-5-7-7-12-7s-10 2-12 7z" fill="#1e293b"/><circle cx="28" cy="28" r="1.5" fill="#1e293b"/><circle cx="36" cy="28" r="1.5" fill="#1e293b"/><path d="M28 33c2 2 6 2 8 0" stroke="#9a3412" stroke-width="1.8" fill="none" stroke-linecap="round"/>` },
+    { id: "preset:m_tech", label: "极客眼镜", g: "male", bg: ["#0f766e", "#2dd4bf"], body: `<circle cx="32" cy="56" r="18" fill="#334155"/><circle cx="32" cy="28" r="12" fill="#fde68a"/><path d="M19 25c2-9 7-13 13-13s12 4 13 13c-3-4-8-6-13-6s-9 2-13 6z" fill="#0f172a"/><rect x="23" y="25" width="7" height="5" rx="2" fill="none" stroke="#0f172a" stroke-width="1.8"/><rect x="34" y="25" width="7" height="5" rx="2" fill="none" stroke="#0f172a" stroke-width="1.8"/><path d="M30 27.5h4" stroke="#0f172a" stroke-width="1.6"/><path d="M28.5 34c2 1.8 5 1.8 7 0" stroke="#9a3412" stroke-width="1.8" fill="none" stroke-linecap="round"/>` },
+    { id: "preset:m_warm", label: "暖阳先生", g: "male", bg: ["#d97706", "#fbbf24"], body: `<circle cx="32" cy="56" r="18" fill="#0f766e"/><circle cx="32" cy="28" r="12" fill="#fed7aa"/><path d="M20 27c0-9 5-15 12-15s12 6 12 15c-3-6-7-8-12-8s-9 2-12 8z" fill="#78350f"/><circle cx="28" cy="28.5" r="1.6" fill="#451a03"/><circle cx="36" cy="28.5" r="1.6" fill="#451a03"/><circle cx="25" cy="31.5" r="2" fill="#fb7185" opacity="0.45"/><circle cx="39" cy="31.5" r="2" fill="#fb7185" opacity="0.45"/><path d="M28 33.5c2.2 2.2 5.8 2.2 8 0" stroke="#7c2d12" stroke-width="1.8" fill="none" stroke-linecap="round"/>` },
+    { id: "preset:m_outdoor", label: "活力少年", g: "male", bg: ["#2563eb", "#60a5fa"], body: `<circle cx="32" cy="56" r="18" fill="#1d4ed8"/><circle cx="32" cy="29" r="11.5" fill="#ffedd5"/><path d="M19 25c1-8 7-12 13-12s12 4 13 12z" fill="#ef4444"/><rect x="20" y="22" width="24" height="4" rx="2" fill="#dc2626"/><circle cx="28" cy="29" r="1.5" fill="#1e293b"/><circle cx="36" cy="29" r="1.5" fill="#1e293b"/><path d="M28 34c2 2 6 2 8 0" stroke="#9a3412" stroke-width="1.8" fill="none" stroke-linecap="round"/>` },
+    { id: "preset:f_elegant", label: "优雅玫瑰", g: "female", bg: ["#db2777", "#f472b6"], body: `<path d="M16 44c0-18 6-32 16-32s16 14 16 32z" fill="#4c1d95"/><circle cx="32" cy="56" r="18" fill="#be185d"/><circle cx="32" cy="28" r="11.5" fill="#ffedd5"/><path d="M20 26c2-8 7-12 12-12s10 4 12 12c-4-4-8-5-12-5s-8 1-12 5z" fill="#3b0764"/><circle cx="28" cy="28.5" r="1.5" fill="#312e81"/><circle cx="36" cy="28.5" r="1.5" fill="#312e81"/><circle cx="24.5" cy="31.5" r="2" fill="#fda4af" opacity="0.65"/><circle cx="39.5" cy="31.5" r="2" fill="#fda4af" opacity="0.65"/><path d="M28.5 34c2 1.8 5 1.8 7 0" stroke="#be123c" stroke-width="1.8" fill="none" stroke-linecap="round"/>` },
+    { id: "preset:f_bloom", label: "甜美丸子头", g: "female", bg: ["#e11d48", "#fb7185"], body: `<circle cx="32" cy="12" r="6.5" fill="#451a03"/><circle cx="32" cy="56" r="18" fill="#ec4899"/><circle cx="32" cy="29" r="12" fill="#ffedd5"/><path d="M20 27c1-8 6-12 12-12s11 4 12 12c-4-4-8-5-12-5s-8 1-12 5z" fill="#451a03"/><circle cx="28" cy="29" r="1.6" fill="#451a03"/><circle cx="36" cy="29" r="1.6" fill="#451a03"/><circle cx="24" cy="32" r="2.2" fill="#f43f5e" opacity="0.45"/><circle cx="40" cy="32" r="2.2" fill="#f43f5e" opacity="0.45"/><path d="M28.5 34c2 2 5 2 7 0" stroke="#be123c" stroke-width="1.8" fill="none" stroke-linecap="round"/>` },
+    { id: "preset:f_sunny", label: "元气短发", g: "female", bg: ["#f97316", "#fb923c"], body: `<circle cx="32" cy="26" r="14" fill="#7c2d12"/><circle cx="32" cy="56" r="18" fill="#fef3c7"/><circle cx="32" cy="29" r="11.5" fill="#ffedd5"/><path d="M20 27c3-6 7-8 12-8s9 2 12 8c-4-2-8-3-12-3s-8 1-12 3z" fill="#7c2d12"/><circle cx="28" cy="29" r="1.5" fill="#431407"/><circle cx="36" cy="29" r="1.5" fill="#431407"/><path d="M28 34c2 2.2 6 2.2 8 0" stroke="#c2410c" stroke-width="1.8" fill="none" stroke-linecap="round"/>` },
+    { id: "preset:f_art", label: "知性文艺", g: "female", bg: ["#7c3aed", "#c084fc"], body: `<path d="M17 45c0-18 6-31 15-31s15 13 15 31z" fill="#1e1b4b"/><circle cx="32" cy="56" r="18" fill="#6d28d9"/><circle cx="32" cy="28" r="11.5" fill="#fef2f2"/><path d="M20 26c2-7 7-11 12-11s10 4 12 11c-4-4-8-5-12-5s-8 1-12 5z" fill="#1e1b4b"/><circle cx="27.5" cy="28.5" r="3.6" fill="none" stroke="#312e81" stroke-width="1.6"/><circle cx="36.5" cy="28.5" r="3.6" fill="none" stroke="#312e81" stroke-width="1.6"/><path d="M31.1 28.5h1.8" stroke="#312e81" stroke-width="1.6"/><path d="M28.5 34.5c2 1.8 5 1.8 7 0" stroke="#9d174d" stroke-width="1.7" fill="none" stroke-linecap="round"/>` },
+    { id: "preset:n_cat", label: "治愈橘猫", g: "other", bg: ["#f59e0b", "#fcd34d"], body: `<polygon points="18,16 25,24 17,30" fill="#ea580c"/><polygon points="46,16 39,24 47,30" fill="#ea580c"/><circle cx="32" cy="35" r="16" fill="#fb923c"/><ellipse cx="32" cy="40" rx="8" ry="6" fill="#ffedd5"/><circle cx="26" cy="32" r="2.2" fill="#1e293b"/><circle cx="38" cy="32" r="2.2" fill="#1e293b"/><polygon points="32,37 30,35 34,35" fill="#f43f5e"/><path d="M28 40c2 2 4 0 4-2 0 2 2 4 4 2" stroke="#7c2d12" stroke-width="1.6" fill="none" stroke-linecap="round"/>` },
+    { id: "preset:n_shiba", label: "微笑柴犬", g: "other", bg: ["#059669", "#34d399"], body: `<polygon points="16,17 25,24 18,32" fill="#d97706"/><polygon points="48,17 39,24 46,32" fill="#d97706"/><circle cx="32" cy="35" r="16" fill="#f59e0b"/><path d="M19 36c3-3 7-3 13 0 6-3 10-3 13 0 0 9-6 15-13 15s-13-6-13-15z" fill="#fffbeb"/><circle cx="26" cy="32" r="2.1" fill="#1e293b"/><circle cx="38" cy="32" r="2.1" fill="#1e293b"/><circle cx="32" cy="37" r="2.2" fill="#1e293b"/><path d="M29 41c2 2 4 2 6 0" stroke="#78350f" stroke-width="1.6" fill="none" stroke-linecap="round"/>` },
+    { id: "preset:n_panda", label: "软萌熊猫", g: "other", bg: ["#0d9488", "#5eead4"], body: `<circle cx="19" cy="20" r="6" fill="#1e293b"/><circle cx="45" cy="20" r="6" fill="#1e293b"/><circle cx="32" cy="35" r="16" fill="#f8fafc"/><ellipse cx="25" cy="32" rx="4.5" ry="5.5" transform="rotate(-18 25 32)" fill="#1e293b"/><ellipse cx="39" cy="32" rx="4.5" ry="5.5" transform="rotate(18 39 32)" fill="#1e293b"/><circle cx="26" cy="32" r="1.6" fill="#fff"/><circle cx="38" cy="32" r="1.6" fill="#fff"/><ellipse cx="32" cy="38" rx="2.8" ry="2" fill="#1e293b"/><path d="M28 42c2 2 6 2 8 0" stroke="#1e293b" stroke-width="1.6" fill="none" stroke-linecap="round"/>` },
+    { id: "preset:n_star", label: "极光星月", g: "other", bg: ["#4f46e5", "#06b6d4"], body: `<circle cx="32" cy="32" r="20" fill="rgba(255,255,255,0.12)"/><path d="M36 16a15 15 0 1 0 12 23A12 12 0 1 1 36 16z" fill="#fde047"/><polygon points="43,18 44.5,22 48.5,23.5 44.5,25 43,29 41.5,25 37.5,23.5 41.5,22" fill="#fef9c3"/><circle cx="22" cy="24" r="1.8" fill="#e0f2fe"/>` },
+  ];
+
+  function defaultAvatarForGender(g) {
+    return g === "male" ? "preset:m_gentleman" : g === "female" ? "preset:f_elegant" : "preset:n_star";
+  }
+
+  function renderPresetSvg(preset) {
+    const uid = `g_${preset.id.replace(/[^a-z0-9]/gi, "_")}_${Math.random().toString(36).slice(2, 6)}`;
+    return `<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="${uid}" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${preset.bg[0]}"/><stop offset="100%" stop-color="${preset.bg[1]}"/></linearGradient></defs><rect width="64" height="64" fill="url(#${uid})"/>${preset.body}</svg>`;
+  }
+
+  function renderAvatarHtml(avatar, name = "", gender = "unspecified", sizeCls = "avatar-sm") {
+    const ring = gender === "male" ? "avatar-ring-male" : gender === "female" ? "avatar-ring-female" : "avatar-ring-other";
+    const val = (avatar || "").trim() || defaultAvatarForGender(gender);
+    if (val.startsWith("data:image/")) {
+      return `<span class="avatar ${sizeCls} ${ring}" title="${esc(name)}"><img src="${esc(val)}" alt="${esc(name)}" /></span>`;
+    }
+    const preset = AVATAR_PRESETS.find((p) => p.id === val) || AVATAR_PRESETS.find((p) => p.id === defaultAvatarForGender(gender)) || AVATAR_PRESETS[0];
+    return `<span class="avatar ${sizeCls} ${ring}" title="${esc(name || preset.label)}">${renderPresetSvg(preset)}</span>`;
+  }
+
+  function renderGenderBadge(gender) {
+    const [txt, cls] = GENDER_META[gender] || GENDER_META.unspecified;
+    return `<span class="gender-pill ${cls}">${esc(txt)}</span>`;
+  }
+
+  function memberByIdOrName(userId, fallbackName) {
+    const list = state.familyMembers || [];
+    if (userId) {
+      const m = list.find((x) => x.id === Number(userId));
+      if (m) return m;
+    }
+    if (fallbackName) {
+      const m = list.find((x) => x.display_name === fallbackName || x.username === fallbackName);
+      if (m) return m;
+    }
+    return null;
+  }
+
+  function compressAvatarFile(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error("读取图片失败"));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error("不支持的图片格式"));
+        img.onload = () => {
+          const canvas = document.createElement("canvas");
+          canvas.width = 160;
+          canvas.height = 160;
+          const ctx = canvas.getContext("2d");
+          const side = Math.min(img.width, img.height);
+          const sx = Math.floor((img.width - side) / 2);
+          const sy = Math.floor((img.height - side) / 2);
+          ctx.drawImage(img, sx, sy, side, side, 0, 0, 160, 160);
+          resolve(canvas.toDataURL("image/jpeg", 0.84));
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function mountAvatarPicker(containerEl, initialValue, initialGender, genderSelectEl) {
+    if (!containerEl) return null;
+    let current = (initialValue || "").trim() || defaultAvatarForGender(initialGender || "unspecified");
+    let customPicked = Boolean(initialValue);
+
+    const draw = () => {
+      const g = genderSelectEl ? genderSelectEl.value : initialGender || "unspecified";
+      containerEl.innerHTML = `
+        <div class="avatar-upload-bar">
+          <div class="js-av-preview">${renderAvatarHtml(current, "当前头像", g, "avatar-lg")}</div>
+          <div style="display:flex;flex-direction:column;gap:4px;">
+            <label class="btn btn-secondary btn-sm file-btn">上传本地照片<input type="file" accept="image/jpeg,image/png,image/webp" class="js-av-file" hidden /></label>
+            <span class="muted" style="font-size:11px;">支持点选下方精美头像或上传个人照片（自动正方形裁剪）</span>
+          </div>
+        </div>
+        <div class="avatar-picker-grid">
+          ${AVATAR_PRESETS.map((p) => `<button type="button" class="avatar-choice ${current === p.id ? "active" : ""}" data-preset="${p.id}" title="${esc(p.label)}">${renderAvatarHtml(p.id, p.label, p.g, "avatar-md")}</button>`).join("")}
+        </div>
+      `;
+      containerEl.querySelectorAll(".avatar-choice").forEach((btn) => {
+        btn.onclick = () => {
+          current = btn.dataset.preset;
+          customPicked = true;
+          draw();
+        };
+      });
+      const fileInp = containerEl.querySelector(".js-av-file");
+      if (fileInp) {
+        fileInp.onchange = async (ev) => {
+          const f = ev.target.files?.[0];
+          if (!f) return;
+          try {
+            current = await compressAvatarFile(f);
+            customPicked = true;
+            draw();
+          } catch (e) { showToast(e.message, true); }
+        };
+      }
+    };
+
+    if (genderSelectEl) {
+      genderSelectEl.addEventListener("change", () => {
+        if (!customPicked || !current.startsWith("data:image/")) {
+          if (!customPicked) current = defaultAvatarForGender(genderSelectEl.value);
+        }
+        draw();
+      });
+    }
+    draw();
+    return {
+      getValue: () => current,
+      setValue: (v) => { current = v; draw(); },
+    };
+  }
+
+  let setupAvatarPicker = null;
+  let joinAvatarPicker = null;
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) =>
@@ -98,15 +239,24 @@
 
   function showAuthGate(initialized, authenticated, info = {}) {
     if (authenticated) {
+      const gender = info.gender || "unspecified";
+      const avatar = info.avatar || defaultAvatarForGender(gender);
       state.user = {
+        id: info.user_id || state.user.id || 0,
         username: info.username || "admin",
         display_name: info.display_name || info.username || "admin",
+        gender,
+        avatar,
         party_side: info.party_side || "side_a",
         is_admin: Boolean(info.is_admin),
       };
       $("auth-gate").classList.add("hidden");
       $("app-shell").classList.remove("hidden");
+      $("current-user-avatar").innerHTML = renderAvatarHtml(avatar, state.user.display_name, gender, "avatar-md");
       $("current-user-label").textContent = state.user.display_name;
+      const [gTxt, gCls] = GENDER_META[gender] || GENDER_META.unspecified;
+      $("current-gender-badge").textContent = gTxt;
+      $("current-gender-badge").className = `gender-pill ${gCls}`;
       $("current-side-badge").textContent = SIDE_LABEL[state.user.party_side] || state.user.party_side;
       $("sidebar-family-name").textContent = info.family_name || "HomeOS";
       $("sidebar-version").textContent = `v${info.version || state.version}`;
@@ -130,6 +280,8 @@
       state.version = auth.version || state.version;
       if (auth.authenticated) {
         showAuthGate(auth.initialized, true, auth);
+        const fam = await api("/api/family/members").catch(() => ({ members: [] }));
+        state.familyMembers = fam.members || [];
         await switchTab(state.tab);
       } else {
         showAuthGate(auth.initialized, false, auth);
@@ -383,14 +535,17 @@
       list.length
         ? list
             .map(
-              (a) => `<div class="arg-card">
+              (a) => {
+                const mem = memberByIdOrName(a.author_user_id, a.author_name);
+                const avHtml = renderAvatarHtml(mem?.avatar, a.author_name, mem?.gender || (a.party_side === "side_b" ? "female" : "male"), "avatar-xs");
+                return `<div class="arg-card">
                 <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;">
                   <strong>${esc(a.title)}</strong>
                   <span class="badge">${esc(ARG_TYPE_LABEL[a.arg_type] || a.arg_type)} · 权重${a.weight_claim}</span>
                 </div>
                 <div style="font-size:13px;margin:6px 0;">${esc(a.content)}</div>
                 <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;" class="muted">
-                  <span>提出人：${esc(a.author_name)}</span>
+                  <span style="display:inline-flex;align-items:center;gap:5px;">${avHtml}提出人：${esc(a.author_name)}</span>
                   ${
                     a.can_edit
                       ? `<div class="btn-group">
@@ -400,7 +555,8 @@
                       : `<span>（对方陈述只读）</span>`
                   }
                 </div>
-              </div>`
+              </div>`;
+              }
             )
             .join("")
         : `<div class="muted" style="font-size:13px;">暂未提交道理</div>`;
@@ -643,7 +799,10 @@
     const updHtml = updates.length
       ? updates
           .map(
-            (u) => `<div class="arg-card">
+            (u) => {
+              const um = memberByIdOrName(u.author_user_id, u.author_name);
+              const uAv = renderAvatarHtml(um?.avatar, u.author_name, um?.gender, "avatar-xs");
+              return `<div class="arg-card">
               <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;">
                 <div>
                   <span class="badge ok">${esc(UPD_TYPE_LABEL[u.update_type] || u.update_type)}</span>
@@ -654,10 +813,11 @@
               </div>
               <div style="font-size:13px;margin:6px 0;">${esc(u.content)}</div>
               <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;" class="muted">
-                <span>${esc(u.author_name)} (${esc(SIDE_LABEL[u.party_side] || u.party_side)}) · 更新于 ${esc(u.updated_at.slice(0, 19).replace("T", " "))}</span>
+                <span style="display:inline-flex;align-items:center;gap:5px;">${uAv}${esc(u.author_name)} (${esc(SIDE_LABEL[u.party_side] || u.party_side)}) · 更新于 ${esc(u.updated_at.slice(0, 19).replace("T", " "))}</span>
                 ${u.can_edit ? `<button class="btn btn-ghost btn-sm" onclick="window.__homeos.openProjectUpdateModal(${u.id})" type="button">修改提交内容</button>` : `<span>（他人提交只读）</span>`}
               </div>
-            </div>`
+            </div>`;
+            }
           )
           .join("")
       : `<div class="muted">暂无进展记录，点击「追加进展」开始追踪。</div>`;
@@ -670,9 +830,12 @@
             const resTargetTxt = r.stance === "reserve" && r.reservation_target
               ? `<span class="badge warn">保留针对：${esc(RES_TARGET_LABEL[r.reservation_target] || r.reservation_target)}</span>`
               : "";
+            const rm = memberByIdOrName(r.reviewer_user_id, r.reviewer_name);
+            const rAv = renderAvatarHtml(rm?.avatar, r.reviewer_name, rm?.gender, "avatar-xs");
             return `<div class="arg-card">
               <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center;">
                 <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                  ${rAv}
                   <strong>复核人：${esc(r.reviewer_name)}</strong>
                   <span class="badge ${satCls}">满意度：${satTxt}</span>
                   <span class="badge ${stanceCls}">立场：${stanceTxt}</span>
@@ -707,14 +870,16 @@
           .join("")
       : `<div class="muted">暂无历史记录</div>`;
 
+    const om = memberByIdOrName(p.owner_user_id, p.owner_name);
+    const rvm = memberByIdOrName(p.reviewer_user_id, p.reviewer_name);
     $("project-detail-pane").innerHTML = `
       <div class="card">
         <div class="card-header">
           <div>
             <h3 style="margin:0;">${esc(p.title)}</h3>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
-              <span class="badge ok">负责人：${esc(p.owner_name)}</span>
-              <span class="badge warn">复核人：${esc(p.reviewer_name || "任意成员(未专人锁定)")}</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;align-items:center;">
+              <span class="badge ok" style="display:inline-flex;align-items:center;gap:4px;">${renderAvatarHtml(om?.avatar, p.owner_name, om?.gender, "avatar-xs")}负责人：${esc(p.owner_name)}</span>
+              <span class="badge warn" style="display:inline-flex;align-items:center;gap:4px;">${p.reviewer_name ? renderAvatarHtml(rvm?.avatar, p.reviewer_name, rvm?.gender, "avatar-xs") : ""}复核人：${esc(p.reviewer_name || "任意成员(未专人锁定)")}</span>
               <span class="badge">${esc(p.category)} · 目标日 ${esc(p.target_date || "未设")}</span>
             </div>
           </div>
@@ -966,7 +1131,13 @@
     $("family-invite-badge").textContent = fam.invite_code ? `邀请码：${fam.invite_code}` : "普通成员";
     const rows = state.familyMembers
       .map(
-        (m) => `<tr><td>${esc(m.display_name)}</td><td><code>${esc(m.username)}</code></td><td><span class="badge">${esc(SIDE_LABEL[m.party_side] || m.party_side)}</span></td><td>${m.is_admin ? "管理员" : "成员"}</td></tr>`
+        (m) => `<tr>
+          <td><div style="display:flex;align-items:center;gap:8px;">${renderAvatarHtml(m.avatar, m.display_name, m.gender, "avatar-sm")}<div><strong>${esc(m.display_name)}</strong><div>${renderGenderBadge(m.gender)}</div></div></div></td>
+          <td><code>${esc(m.username)}</code></td>
+          <td><span class="badge">${esc(SIDE_LABEL[m.party_side] || m.party_side)}</span></td>
+          <td>${m.is_admin ? "管理员" : "成员"}</td>
+          <td>${state.user.is_admin || m.username === state.user.username ? `<button class="btn btn-ghost btn-sm" onclick="window.__homeos.openEditMemberModal(${m.id})" type="button">编辑头像/资料</button>` : ""}</td>
+        </tr>`
       )
       .join("");
     const adminTools = state.user.is_admin
@@ -976,7 +1147,7 @@
         </div>`
       : `<div class="muted" style="font-size:12px;">当前家庭共 ${state.familyMembers.length} 个独立账号共享同一账本与争议库。</div>`;
     $("family-members-box").innerHTML = `
-      <div class="table-wrap"><table class="data-table"><thead><tr><th>称呼</th><th>账号名</th><th>争议方</th><th>角色</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <div class="table-wrap"><table class="data-table"><thead><tr><th>成员 / 性别</th><th>账号名</th><th>争议方</th><th>角色</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>
       ${adminTools}
     `;
   }
@@ -1315,9 +1486,12 @@
       } catch (e) { showToast(e.message, true); }
     },
     openCreateMemberModal: () => {
+      let picker = null;
       openModal("为伴侣/家庭成员开设独立账号",
         `<div class="field-row"><label>账号名</label><input id="m-mem-user" required minlength="2" placeholder="如：wife" /></div>
          <div class="field-row"><label>称呼/昵称</label><input id="m-mem-disp" required placeholder="如：太太" /></div>
+         <div class="field-row"><label>性别</label><select id="m-mem-gender"><option value="female">女 (♀)</option><option value="male">男 (♂)</option><option value="other">其他</option><option value="unspecified">暂不公开</option></select></div>
+         <div class="field-row"><label>专属头像</label><div id="m-mem-avatar" class="avatar-picker-wrap"></div></div>
          <div class="field-row"><label>争议方归属</label><select id="m-mem-side"><option value="side_b">乙方</option><option value="side_a">甲方</option><option value="member">通用成员</option></select></div>
          <div class="field-row"><label>初始密码</label><input id="m-mem-pw" type="password" required minlength="6" /></div>`,
         async () => {
@@ -1326,6 +1500,8 @@
             body: JSON.stringify({
               username: $("m-mem-user").value.trim(),
               display_name: $("m-mem-disp").value.trim(),
+              gender: $("m-mem-gender").value,
+              avatar: picker ? picker.getValue() : null,
               party_side: $("m-mem-side").value,
               password: $("m-mem-pw").value,
             }),
@@ -1333,6 +1509,57 @@
           showToast("成员独立账号已创建");
           await renderSettings();
         });
+      picker = mountAvatarPicker($("m-mem-avatar"), "preset:f_elegant", "female", $("m-mem-gender"));
+    },
+    openProfileModal: () => {
+      let picker = null;
+      openModal("编辑个人资料、性别与头像",
+        `<div class="field-row"><label>称呼/昵称</label><input id="m-prof-disp" required value="${esc(state.user.display_name)}" /></div>
+         <div class="field-row"><label>性别</label><select id="m-prof-gender"><option value="male" ${state.user.gender === "male" ? "selected" : ""}>男 (♂)</option><option value="female" ${state.user.gender === "female" ? "selected" : ""}>女 (♀)</option><option value="other" ${state.user.gender === "other" ? "selected" : ""}>其他</option><option value="unspecified" ${state.user.gender === "unspecified" ? "selected" : ""}>暂不公开</option></select></div>
+         <div class="field-row"><label>专属头像</label><div id="m-prof-avatar" class="avatar-picker-wrap"></div></div>`,
+        async () => {
+          const r = await api("/api/auth/profile", {
+            method: "PUT",
+            body: JSON.stringify({
+              display_name: $("m-prof-disp").value.trim(),
+              gender: $("m-prof-gender").value,
+              avatar: picker ? picker.getValue() : state.user.avatar,
+            }),
+          });
+          showAuthGate(true, true, { ...r.user, family_name: $("sidebar-family-name").textContent, version: state.version });
+          const fam = await api("/api/family/members").catch(() => ({ members: [] }));
+          state.familyMembers = fam.members || [];
+          showToast("个人资料与头像已更新");
+          await switchTab(state.tab);
+        });
+      picker = mountAvatarPicker($("m-prof-avatar"), state.user.avatar, state.user.gender, $("m-prof-gender"));
+    },
+    openEditMemberModal: (memberId) => {
+      const m = (state.familyMembers || []).find((x) => x.id === Number(memberId));
+      if (!m) return;
+      let picker = null;
+      openModal(`编辑家庭成员资料：${m.display_name}`,
+        `<div class="field-row"><label>称呼/昵称</label><input id="m-ed-disp" required value="${esc(m.display_name)}" /></div>
+         <div class="field-row"><label>性别</label><select id="m-ed-gender"><option value="male" ${m.gender === "male" ? "selected" : ""}>男 (♂)</option><option value="female" ${m.gender === "female" ? "selected" : ""}>女 (♀)</option><option value="other" ${m.gender === "other" ? "selected" : ""}>其他</option><option value="unspecified" ${m.gender === "unspecified" ? "selected" : ""}>暂不公开</option></select></div>
+         <div class="field-row"><label>争议方归属</label><select id="m-ed-side"><option value="side_a" ${m.party_side === "side_a" ? "selected" : ""}>甲方</option><option value="side_b" ${m.party_side === "side_b" ? "selected" : ""}>乙方</option><option value="member" ${m.party_side === "member" ? "selected" : ""}>通用成员</option></select></div>
+         <div class="field-row"><label>专属头像</label><div id="m-ed-avatar" class="avatar-picker-wrap"></div></div>`,
+        async () => {
+          const r = await api(`/api/family/members/${m.id}`, {
+            method: "PUT",
+            body: JSON.stringify({
+              display_name: $("m-ed-disp").value.trim(),
+              gender: $("m-ed-gender").value,
+              party_side: $("m-ed-side").value,
+              avatar: picker ? picker.getValue() : m.avatar,
+            }),
+          });
+          if (m.username === state.user.username) {
+            showAuthGate(true, true, { ...r.user, family_name: $("sidebar-family-name").textContent, version: state.version });
+          }
+          showToast("成员性别与头像已保存");
+          await renderSettings();
+        });
+      picker = mountAvatarPicker($("m-ed-avatar"), m.avatar, m.gender, $("m-ed-gender"));
     },
     rotateInviteCode: async () => {
       try {
@@ -1346,6 +1573,9 @@
   function bindEvents() {
     $("auth-theme-btn").onclick = cycleTheme;
     $("theme-toggle-btn").onclick = cycleTheme;
+    if ($("user-profile-pill")) $("user-profile-pill").onclick = () => window.__homeos.openProfileModal();
+    setupAvatarPicker = mountAvatarPicker($("setup-avatar-picker"), "preset:m_gentleman", "male", $("setup-gender"));
+    joinAvatarPicker = mountAvatarPicker($("join-avatar-picker"), "preset:f_elegant", "female", $("join-gender"));
 
     document.querySelectorAll("#auth-mode-tabs .subtab").forEach((btn) => {
       btn.onclick = () => {
@@ -1372,10 +1602,14 @@
             family_name: $("setup-family-name").value.trim(),
             username: $("setup-username").value.trim(),
             display_name: $("setup-display-name").value.trim(),
+            gender: $("setup-gender").value,
+            avatar: setupAvatarPicker ? setupAvatarPicker.getValue() : null,
             password: pw,
           }),
         });
         showAuthGate(true, true, res);
+        const fam = await api("/api/family/members").catch(() => ({ members: [] }));
+        state.familyMembers = fam.members || [];
         showToast(`家庭创建成功！邀请码：${res.invite_code}`);
         await switchTab("overview");
       } catch (e) {
@@ -1394,6 +1628,8 @@
         });
         $("login-password").value = "";
         showAuthGate(true, true, res);
+        const fam = await api("/api/family/members").catch(() => ({ members: [] }));
+        state.familyMembers = fam.members || [];
         await switchTab("overview");
       } catch (e) {
         $("login-error").textContent = e.message;
@@ -1411,12 +1647,16 @@
             invite_code: $("join-code").value.trim(),
             username: $("join-username").value.trim(),
             display_name: $("join-display").value.trim(),
+            gender: $("join-gender").value,
+            avatar: joinAvatarPicker ? joinAvatarPicker.getValue() : null,
             party_side: $("join-side").value,
             password: $("join-password").value,
           }),
         });
         $("join-password").value = "";
         showAuthGate(true, true, res);
+        const fam = await api("/api/family/members").catch(() => ({ members: [] }));
+        state.familyMembers = fam.members || [];
         showToast("已用独立账号加入家庭");
         await switchTab("overview");
       } catch (e) {

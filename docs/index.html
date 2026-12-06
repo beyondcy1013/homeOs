@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light dark" />
   <title>HomeOS — 家庭财务、投资、争议AI裁判与决策在线中心</title>
   <link rel="icon" href="./icon.ico" />
-  <link rel="stylesheet" href="./styles.css?v=1.26.12-r2" />
+  <link rel="stylesheet" href="./styles.css?v=1.26.12-r3" />
 </head>
 <body>
   <!-- Auth Gate -->
@@ -41,6 +41,8 @@
           <div class="field-row"><label for="setup-family-name">家庭名称</label><input id="setup-family-name" type="text" required value="家庭财富与决策中心" /></div>
           <div class="field-row"><label for="setup-username">管理员账号</label><input id="setup-username" type="text" required minlength="2" maxlength="32" value="husband" /></div>
           <div class="field-row"><label for="setup-display-name">称呼/昵称</label><input id="setup-display-name" type="text" value="先生" /></div>
+          <div class="field-row"><label for="setup-gender">成员性别</label><select id="setup-gender"><option value="male">男 (♂)</option><option value="female">女 (♀)</option><option value="other">其他</option><option value="unspecified">暂不公开</option></select></div>
+          <div class="field-row"><label>专属头像</label><div id="setup-avatar-picker" class="avatar-picker-wrap"></div></div>
           <div class="field-row"><label for="setup-password">登录密码</label><input id="setup-password" type="password" required minlength="6" placeholder="至少 6 位字符" /></div>
           <div class="field-row"><label for="setup-confirm">确认密码</label><input id="setup-confirm" type="password" required minlength="6" placeholder="再次输入密码" /></div>
           <div id="setup-error" class="form-error hidden"></div>
@@ -65,6 +67,8 @@
           <div class="field-row"><label for="join-code">家庭邀请码</label><input id="join-code" type="text" required placeholder="如：HOME-XXXXXX" /></div>
           <div class="field-row"><label for="join-username">新账号名</label><input id="join-username" type="text" required minlength="2" placeholder="如：wife" /></div>
           <div class="field-row"><label for="join-display">显示称呼</label><input id="join-display" type="text" placeholder="如：太太" /></div>
+          <div class="field-row"><label for="join-gender">成员性别</label><select id="join-gender"><option value="female">女 (♀)</option><option value="male">男 (♂)</option><option value="other">其他</option><option value="unspecified">暂不公开</option></select></div>
+          <div class="field-row"><label>专属头像</label><div id="join-avatar-picker" class="avatar-picker-wrap"></div></div>
           <div class="field-row"><label for="join-side">争议默认方</label><select id="join-side"><option value="side_b">乙方（家庭另一半）</option><option value="side_a">甲方</option><option value="member">通用成员</option></select></div>
           <div class="field-row"><label for="join-password">设置密码</label><input id="join-password" type="password" required minlength="6" placeholder="至少 6 位" /></div>
           <div id="join-error" class="form-error hidden"></div>
@@ -107,11 +111,18 @@
       </nav>
 
       <div class="sidebar-footer">
-        <div class="user-pill">
-          <span class="dot-online"></span>
-          <span id="current-user-label">admin</span>
-          <span id="current-side-badge" class="badge">甲方</span>
-          <span id="sidebar-version" class="badge">v1.26.12</span>
+        <div id="user-profile-pill" class="user-pill" title="点击编辑我的性别与头像">
+          <span id="current-user-avatar"></span>
+          <div style="min-width:0;flex:1;">
+            <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
+              <strong id="current-user-label">admin</strong>
+              <span id="current-gender-badge" class="gender-pill gender-other"></span>
+            </div>
+            <div style="display:flex;align-items:center;gap:4px;margin-top:2px;">
+              <span id="current-side-badge" class="badge">甲方</span>
+              <span id="sidebar-version" class="badge">v1.26.12</span>
+            </div>
+          </div>
         </div>
         <div class="footer-actions">
           <button id="theme-toggle-btn" class="btn btn-ghost btn-sm" type="button">主题：自动</button>
@@ -259,6 +270,7 @@
             <option value="project_update">项目进展</option>
             <option value="project_review">项目复核</option>
             <option value="llm_profile">大模型配置</option>
+            <option value="user_profile">成员资料</option>
             <option value="dispute">家庭争议</option>
             <option value="dispute_argument">争议道理</option>
             <option value="dispute_ruling">AI裁判</option>
@@ -363,6 +375,6 @@
     </form>
   </dialog>
 
-  <script src="./app.js?v=1.26.12-r2"></script>
+  <script src="./app.js?v=1.26.12-r3"></script>
 </body>
 </html>
