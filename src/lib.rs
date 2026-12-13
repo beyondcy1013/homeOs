@@ -131,10 +131,14 @@ pub fn build_app(state: AppState) -> Router {
             put(routes::decisions_resources::update_resource)
                 .delete(routes::decisions_resources::delete_resource),
         )
-        // Disputes, AI 5-Step Boundary Ruling & Post-Ruling Reflections
+        // Disputes, AI 5-Step Boundary Ruling, Blind Mode, Fact Ack, Contracts & Reflections
         .route(
             "/api/disputes",
             get(routes::disputes::list_disputes).post(routes::disputes::create_dispute),
+        )
+        .route(
+            "/api/disputes/ref-candidates",
+            get(routes::disputes::list_ref_candidates),
         )
         .route(
             "/api/disputes/:id",
@@ -143,12 +147,24 @@ pub fn build_app(state: AppState) -> Router {
                 .delete(routes::disputes::delete_dispute),
         )
         .route(
+            "/api/disputes/:id/ready",
+            post(routes::disputes::mark_side_ready),
+        )
+        .route(
+            "/api/disputes/:id/close",
+            post(routes::disputes::sign_closure_and_contract),
+        )
+        .route(
             "/api/disputes/:id/arguments",
             post(routes::disputes::add_argument),
         )
         .route(
             "/api/disputes/:id/arguments/:arg_id",
             put(routes::disputes::update_argument).delete(routes::disputes::delete_argument),
+        )
+        .route(
+            "/api/disputes/:id/arguments/:arg_id/ack",
+            post(routes::disputes::ack_argument_fact),
         )
         .route(
             "/api/disputes/:id/adjudicate",
@@ -161,6 +177,11 @@ pub fn build_app(state: AppState) -> Router {
         .route(
             "/api/disputes/:id/reflections/:ref_id",
             delete(routes::disputes::delete_reflection),
+        )
+        .route("/api/contracts", get(routes::disputes::list_contracts))
+        .route(
+            "/api/contracts/:id/archive",
+            put(routes::disputes::archive_contract),
         )
         // Family Projects & Immutable History Ledger (Read-only history, no PUT/DELETE)
         .route(

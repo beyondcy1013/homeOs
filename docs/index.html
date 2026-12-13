@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light dark" />
   <title>HomeOS — 家庭财务、投资、争议AI裁判与决策在线中心</title>
   <link rel="icon" href="./icon.ico" />
-  <link rel="stylesheet" href="./styles.css?v=1.26.12-r3" />
+  <link rel="stylesheet" href="./styles.css?v=1.26.12-r4" />
 </head>
 <body>
   <!-- Auth Gate -->
@@ -233,15 +233,29 @@
 
       <!-- Tab: Disputes & AI Boundary Ruling -->
       <section id="tab-disputes" class="tab-panel hidden">
-        <div class="section-toolbar">
-          <span class="muted">同家庭双账号各自举证陈述道理，AI 分五步核验事实与契约边界，严禁 50/50 和稀泥，并沉淀事后进展与反思。</span>
-          <button id="new-dispute-btn" class="btn btn-primary" type="button">+ 发起新争议事项</button>
+        <div class="subtabs" id="disputes-subtabs">
+          <button class="subtab active" data-subtab="disp-board" type="button">争议调解台</button>
+          <button class="subtab" data-subtab="disp-contracts" type="button">已生效家庭契约墙</button>
         </div>
-        <div class="dispute-layout">
-          <div class="dispute-list" id="dispute-list"></div>
-          <div id="dispute-detail-pane" class="stack-sm">
-            <div class="card muted">请选择左侧争议事项，或点击右上角「发起新争议事项」。</div>
+
+        <div id="subtab-disp-board" class="subtab-panel active">
+          <div class="section-toolbar">
+            <span class="muted">双盲冷静陈述 → 站内账单/项目引用 → 事实对齐 → AI 五步裁决 → 签字翻篇立契约，杜绝事后揭老底与重复争吵。</span>
+            <button id="new-dispute-btn" class="btn btn-primary" type="button">+ 发起新争议事项</button>
           </div>
+          <div class="dispute-layout">
+            <div class="dispute-list" id="dispute-list"></div>
+            <div id="dispute-detail-pane" class="stack-sm">
+              <div class="card muted">请选择左侧争议事项，或点击右上角「发起新争议事项」。</div>
+            </div>
+          </div>
+        </div>
+
+        <div id="subtab-disp-contracts" class="subtab-panel hidden">
+          <div class="section-toolbar">
+            <span class="muted">每次争议翻篇后沉淀为「若出现 X 情况，则按 Y 执行」的可执行家庭契约，后续同类争议将自动提醒引用。</span>
+          </div>
+          <div id="contracts-list" class="card-grid"></div>
         </div>
       </section>
 
@@ -375,6 +389,6 @@
     </form>
   </dialog>
 
-  <script src="./app.js?v=1.26.12-r3"></script>
+  <script src="./app.js?v=1.26.12-r4"></script>
 </body>
 </html>

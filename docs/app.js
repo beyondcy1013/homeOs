@@ -782,14 +782,62 @@
       return { ok: true, total_market_value_cny: Number(totalMv.toFixed(2)), total_cost_cny: Number(totalCost.toFixed(2)), unrealized_pnl_cny: Number(pnl.toFixed(2)), unrealized_pnl_pct: totalCost > 0 ? Number(((pnl / totalCost) * 100).toFixed(2)) : 0, total_dividends_cny: Number(divs.toFixed(2)), holdings_count: holdings.length, top5_concentration_pct: totalMv > 0 ? Number(((top5 / totalMv) * 100).toFixed(1)) : 0, rebalance };
     }
 
-    // Disputes, AI Ruling & Reflections
+    // Disputes, AI Ruling, Calming, Citations & Contracts
+    if (cleanPath === "/api/contracts" && method === "GET") {
+      const items = (v.family_contracts || []).slice().sort((a, b) => (a.status === "active" ? 0 : 1) - (b.status === "active" ? 0 : 1) || b.id - a.id);
+      return { ok: true, items };
+    }
+    const contractArchiveMatch = cleanPath.match(/^\/api\/contracts\/(\d+)\/archive$/);
+    if (contractArchiveMatch && method === "PUT") {
+      const cid = Number(contractArchiveMatch[1]);
+      const c = (v.family_contracts || []).find((x) => x.id === cid);
+      if (!c) throw new Error("家庭契约不存在");
+      c.status = "archived";
+      c.updated_at = new Date().toISOString();
+      await appendLocalHistory(v, "family_contract", cid, "dispute", c.source_dispute_id, "archive", me, `归档家庭契约：${c.title}`, null, c);
+      saveVault(v);
+      return { ok: true };
+    }
+    if (cleanPath === "/api/disputes/ref-candidates" && method === "GET") {
+      const did = Number(params.get("dispute_id") || 0);
+      const transactions = (v.transactions || []).slice(0, 20).map((t) => ({
+        kind: "transaction", ref_id: t.id,
+        label: `账单 #${t.id} ${t.occurred_on} ${t.category} ¥${(t.amount_cents / 100).toFixed(2)}`,
+        snapshot: `${t.occurred_on} | ${t.tx_type} | ${t.category} | ¥${(t.amount_cents / 100).toFixed(2)} | ${t.merchant || ""} ${t.note || ""}`,
+      }));
+      const projects = (v.projects || []).slice(0, 20).map((p) => ({
+        kind: "project", ref_id: p.id,
+        label: `项目 #${p.id} ${p.title} (${p.progress_pct}%)`,
+        snapshot: `${p.title} | 状态:${p.status} | 进度:${p.progress_pct}%`,
+      }));
+      const contracts = (v.family_contracts || []).filter((c) => c.status === "active").map((c) => ({
+        kind: "contract", ref_id: c.id,
+        label: `契约 #${c.id} ${c.title}`,
+        snapshot: `若 ${c.if_trigger} → 则 ${c.then_rule}`,
+      }));
+      const argsList = did ? (v.dispute_arguments || []).filter((a) => a.dispute_id === did).map((a) => ({
+        kind: "argument", ref_id: a.id,
+        label: `论点 #${a.id} ${a.title}`,
+        snapshot: `${a.author_name}: ${a.content}`,
+      })) : [];
+      return { ok: true, transactions, projects, contracts, arguments: argsList };
+    }
     if (cleanPath === "/api/disputes" && method === "GET") {
       const items = (v.disputes || []).map((d) => {
         const args = (v.dispute_arguments || []).filter((a) => a.dispute_id === d.id);
         const rulings = (v.dispute_rulings || []).filter((r) => r.dispute_id === d.id).sort((a, b) => b.round_no - a.round_no);
         const refs = (v.dispute_reflections || []).filter((f) => f.dispute_id === d.id);
+        const is_sealed = Boolean(d.side_a_closed && d.side_b_closed) || d.status === "resolved";
+        const blind_unlocked = !d.blind_mode || Boolean(d.side_a_ready && d.side_b_ready);
         return {
           ...d,
+          blind_mode: Boolean(d.blind_mode),
+          side_a_ready: Boolean(d.side_a_ready),
+          side_b_ready: Boolean(d.side_b_ready),
+          blind_unlocked,
+          side_a_closed: Boolean(d.side_a_closed),
+          side_b_closed: Boolean(d.side_b_closed),
+          is_sealed,
           side_a_count: args.filter((a) => a.party_side === "side_a").length,
           side_b_count: args.filter((a) => a.party_side === "side_b").length,
           rulings_count: rulings.length,
@@ -801,11 +849,98 @@
     }
     if (cleanPath === "/api/disputes" && method === "POST") {
       const id = ++v.nextId;
-      const rec = { id, ...body, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+      const rec = {
+        id,
+        ...body,
+        blind_mode: Boolean(body.blind_mode),
+        side_a_ready: false,
+        side_b_ready: false,
+        side_a_closed: false,
+        side_b_closed: false,
+        closed_at: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
       v.disputes.unshift(rec);
       await appendLocalHistory(v, "dispute", id, null, null, "create", me, `发起家庭争议：${body.title}`, null, rec);
       saveVault(v);
       return { ok: true, id };
+    }
+    const dispReadyMatch = cleanPath.match(/^\/api\/disputes\/(\d+)\/ready$/);
+    if (dispReadyMatch && method === "POST") {
+      const id = Number(dispReadyMatch[1]);
+      const d = (v.disputes || []).find((x) => x.id === id);
+      if (!d) throw new Error("争议不存在");
+      if (me.party_side === "side_b") d.side_b_ready = true;
+      else if (me.party_side === "side_a") d.side_a_ready = true;
+      else {
+        if (!d.side_a_ready) d.side_a_ready = true;
+        else d.side_b_ready = true;
+      }
+      const blind_unlocked = !d.blind_mode || Boolean(d.side_a_ready && d.side_b_ready);
+      await appendLocalHistory(v, "dispute", id, null, null, "ready", me, `${me.display_name} 标记双盲陈述完成亮牌`, null, { side_a_ready: d.side_a_ready, side_b_ready: d.side_b_ready });
+      saveVault(v);
+      return { ok: true, side_a_ready: Boolean(d.side_a_ready), side_b_ready: Boolean(d.side_b_ready), blind_unlocked };
+    }
+    const dispCloseMatch = cleanPath.match(/^\/api\/disputes\/(\d+)\/close$/);
+    if (dispCloseMatch && method === "POST") {
+      const id = Number(dispCloseMatch[1]);
+      const d = (v.disputes || []).find((x) => x.id === id);
+      if (!d) throw new Error("争议不存在");
+      if (me.party_side === "side_b") d.side_b_closed = true;
+      else if (me.party_side === "side_a") d.side_a_closed = true;
+      else {
+        if (!d.side_a_closed) d.side_a_closed = true;
+        else d.side_b_closed = true;
+      }
+      const is_sealed = Boolean(d.side_a_closed && d.side_b_closed);
+      if (is_sealed) {
+        d.status = "resolved";
+        d.closed_at = new Date().toISOString();
+      }
+      v.family_contracts = v.family_contracts || [];
+      let contract = v.family_contracts.find((c) => c.source_dispute_id === id);
+      if (!contract) {
+        contract = {
+          id: ++v.nextId,
+          source_dispute_id: id,
+          category: d.category,
+          title: body.contract_title || `${d.title}约定`,
+          if_trigger: body.if_trigger,
+          then_rule: body.then_rule,
+          agreed_by_a: Boolean(d.side_a_closed),
+          agreed_by_b: Boolean(d.side_b_closed),
+          status: "active",
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+        v.family_contracts.unshift(contract);
+      } else {
+        contract.title = body.contract_title || contract.title;
+        contract.if_trigger = body.if_trigger;
+        contract.then_rule = body.then_rule;
+        contract.agreed_by_a = Boolean(d.side_a_closed);
+        contract.agreed_by_b = Boolean(d.side_b_closed);
+        contract.updated_at = new Date().toISOString();
+      }
+      await appendLocalHistory(v, "dispute", id, null, null, "close_sign", me, `${me.display_name} 签署结案翻篇契约：${contract.title}`, null, { is_sealed, contract });
+      saveVault(v);
+      return { ok: true, side_a_closed: Boolean(d.side_a_closed), side_b_closed: Boolean(d.side_b_closed), is_sealed, contract_id: contract.id };
+    }
+    const argAckMatch = cleanPath.match(/^\/api\/disputes\/(\d+)\/arguments\/(\d+)\/ack$/);
+    if (argAckMatch && method === "POST") {
+      const did = Number(argAckMatch[1]);
+      const argId = Number(argAckMatch[2]);
+      const a = (v.dispute_arguments || []).find((x) => x.id === argId && x.dispute_id === did);
+      if (!a) throw new Error("论点不存在");
+      if (a.author_user_id === me.id) throw new Error("只能对另一方提交的道理进行事实认可或异议");
+      if (body.status === "disputed" && !(body.note || "").trim()) throw new Error("提出异议时请填写简短原因");
+      a.fact_ack_status = body.status;
+      a.fact_ack_note = body.note || "";
+      a.fact_ack_by_user_id = me.id;
+      await appendLocalHistory(v, "dispute_argument", argId, "dispute", did, "fact_ack", me, `事实核验(${body.status})：${a.title}`, null, a);
+      saveVault(v);
+      return { ok: true, fact_ack_status: a.fact_ack_status, fact_ack_note: a.fact_ack_note };
     }
     const dispMatch = cleanPath.match(/^\/api\/disputes\/(\d+)$/);
     if (dispMatch) {
@@ -813,12 +948,40 @@
       const d = (v.disputes || []).find((x) => x.id === id);
       if (!d) throw new Error("争议不存在");
       if (method === "GET") {
+        const blind_unlocked = !d.blind_mode || Boolean(d.side_a_ready && d.side_b_ready);
+        const is_sealed = Boolean(d.side_a_closed && d.side_b_closed) || d.status === "resolved";
+        const allArgs = (v.dispute_arguments || []).filter((a) => a.dispute_id === id);
+        let hidden_opponent_count = 0;
+        const visibleArgs = allArgs.filter((a) => {
+          if (blind_unlocked || a.author_user_id === me.id) return true;
+          hidden_opponent_count += 1;
+          return false;
+        }).map((a) => ({
+          ...a,
+          refs: a.refs || [],
+          fact_ack_status: a.fact_ack_status || "pending",
+          fact_ack_note: a.fact_ack_note || "",
+          can_edit: !is_sealed && a.author_user_id === me.id,
+          can_ack: !is_sealed && blind_unlocked && a.author_user_id !== me.id,
+        }));
+        const matching_contracts = (v.family_contracts || []).filter((c) => c.status === "active" && c.category === d.category && c.source_dispute_id !== id);
         return {
           ok: true,
-          dispute: d,
-          arguments: (v.dispute_arguments || []).filter((a) => a.dispute_id === id).map((a) => ({ ...a, can_edit: a.author_user_id === me.id })),
+          dispute: {
+            ...d,
+            blind_mode: Boolean(d.blind_mode),
+            side_a_ready: Boolean(d.side_a_ready),
+            side_b_ready: Boolean(d.side_b_ready),
+            blind_unlocked,
+            hidden_opponent_count,
+            side_a_closed: Boolean(d.side_a_closed),
+            side_b_closed: Boolean(d.side_b_closed),
+            is_sealed,
+          },
+          arguments: visibleArgs,
           rulings: (v.dispute_rulings || []).filter((r) => r.dispute_id === id).sort((a, b) => b.round_no - a.round_no),
           reflections: (v.dispute_reflections || []).filter((f) => f.dispute_id === id).map((f) => ({ ...f, can_delete: f.author_user_id === me.id })),
+          matching_contracts,
         };
       }
       if (method === "PUT") { const before = { ...d }; Object.assign(d, body, { updated_at: new Date().toISOString() }); await appendLocalHistory(v, "dispute", id, null, null, "update", me, `更新争议：${d.title}`, before, d); saveVault(v); return { ok: true }; }
@@ -836,9 +999,11 @@
     const argPostMatch = cleanPath.match(/^\/api\/disputes\/(\d+)\/arguments$/);
     if (argPostMatch && method === "POST") {
       const did = Number(argPostMatch[1]);
+      const d = (v.disputes || []).find((x) => x.id === did);
+      if (d && (Boolean(d.side_a_closed && d.side_b_closed) || d.status === "resolved")) throw new Error("争议已签字翻篇封存，禁止继续追加旧论点");
       const side = (me.party_side === "side_a" || me.party_side === "side_b") ? me.party_side : (body.party_side || "side_a");
       const id = ++v.nextId;
-      const rec = { id, dispute_id: did, author_user_id: me.id, author_name: me.display_name, party_side: side, ...body, created_at: new Date().toISOString() };
+      const rec = { id, dispute_id: did, author_user_id: me.id, author_name: me.display_name, party_side: side, ...body, refs: body.refs || [], fact_ack_status: "pending", fact_ack_note: "", created_at: new Date().toISOString() };
       v.dispute_arguments.push(rec);
       await appendLocalHistory(v, "dispute_argument", id, "dispute", did, "create", me, `提交道理：${body.title}`, null, rec);
       saveVault(v);
@@ -848,6 +1013,8 @@
     if (argItemMatch) {
       const did = Number(argItemMatch[1]);
       const argId = Number(argItemMatch[2]);
+      const d = (v.disputes || []).find((x) => x.id === did);
+      if (d && (Boolean(d.side_a_closed && d.side_b_closed) || d.status === "resolved")) throw new Error("争议已签字翻篇封存，禁止修改或删除已封存论点");
       const a = v.dispute_arguments.find((x) => x.id === argId);
       if (!a) throw new Error("论点不存在");
       if (a.author_user_id !== me.id) throw new Error("仅允许修改或删除本人账号提交的道理");
@@ -859,6 +1026,7 @@
       const did = Number(adjMatch[1]);
       const d = v.disputes.find((x) => x.id === did);
       if (!d) throw new Error("争议不存在");
+      if (d.blind_mode && !(d.side_a_ready && d.side_b_ready)) throw new Error("双盲冷静期尚未结束：请双方均点击「整理完毕·亮牌」后再发起 AI 裁决");
       const args = v.dispute_arguments.filter((a) => a.dispute_id === did);
       if (!args.length) throw new Error("请至少提交一条道理后再裁决");
       const refs = v.dispute_reflections.filter((f) => f.dispute_id === did);
@@ -1564,9 +1732,15 @@
   };
 
   async function renderDisputesTab() {
-    const [res, llmRes] = await Promise.all([api("/api/disputes"), api("/api/llm/profiles").catch(() => ({ items: [] }))]);
+    const [res, llmRes, contractRes] = await Promise.all([api("/api/disputes"), api("/api/llm/profiles").catch(() => ({ items: [] })), api("/api/contracts").catch(() => ({ items: [] }))]);
     state.llmProfiles = llmRes.items || [];
     state.disputes = res.items || [];
+    const contracts = contractRes.items || [];
+    if ($("contracts-list")) {
+      $("contracts-list").innerHTML = contracts.length
+        ? contracts.map((c) => `<div class="card"><div class="card-header"><div><strong>${esc(c.title)}</strong><div class="muted" style="font-size:12px;">分类：${esc(c.category)} · ${c.status === "active" ? "生效中" : "已归档"}</div></div><span class="badge ${c.status === "active" ? "ok" : ""}">${c.status === "active" ? "已立契约" : "已归档"}</span></div><div style="font-size:13px;margin:6px 0;"><strong>如果：</strong>${esc(c.if_trigger)}</div><div style="font-size:13px;margin:6px 0;"><strong>那么：</strong>${esc(c.then_rule)}</div><div class="muted" style="font-size:11px;display:flex;justify-content:space-between;align-items:center;margin-top:8px;"><span>双方签署：${c.agreed_by_a ? "甲✓" : "甲待"} / ${c.agreed_by_b ? "乙✓" : "乙待"}</span>${c.status === "active" ? `<button class="btn btn-ghost btn-sm" onclick="window.__homeos.archiveContract(${c.id})" type="button">归档废止</button>` : ""}</div></div>`).join("")
+        : `<div class="card muted">暂无家庭契约。争议签字翻篇后将自动沉淀至此。</div>`;
+    }
     if (!state.disputes.length) {
       state.activeDisputeId = null;
       $("dispute-list").innerHTML = `<div class="card muted">暂无争议事项</div>`;
@@ -1578,7 +1752,8 @@
     $("dispute-list").innerHTML = state.disputes.map((d) => {
       const [stT, stC] = stM[d.status] || [d.status, ""];
       const rt = d.latest_ruling ? `${d.latest_ruling.ratio_side_a}% : ${d.latest_ruling.ratio_side_b}%` : "未裁决";
-      return `<button class="dispute-item ${d.id === state.activeDisputeId ? "active" : ""}" onclick="window.__homeos.selectDispute(${d.id})" type="button"><div style="display:flex;justify-content:space-between;"><strong>${esc(d.title)}</strong><span class="badge ${stC}">${stT}</span></div><div class="muted" style="font-size:12px;">${esc(d.side_a_label)}(${d.side_a_count}) vs ${esc(d.side_b_label)}(${d.side_b_count}) · ${rt}</div></button>`;
+      const tag = d.is_sealed ? `<span class="badge ok">🔒 已翻篇</span>` : (d.blind_mode && !d.blind_unlocked ? `<span class="badge warn">🙈 双盲中</span>` : "");
+      return `<button class="dispute-item ${d.id === state.activeDisputeId ? "active" : ""}" onclick="window.__homeos.selectDispute(${d.id})" type="button"><div style="display:flex;justify-content:space-between;"><strong>${esc(d.title)}</strong><span class="badge ${stC}">${stT}</span></div><div class="muted" style="font-size:12px;">${esc(d.side_a_label)}(${d.side_a_count}) vs ${esc(d.side_b_label)}(${d.side_b_count}) · ${rt} ${tag}</div></button>`;
     }).join("");
     await loadDisputeDetail(state.activeDisputeId);
   }
@@ -1586,13 +1761,36 @@
   async function loadDisputeDetail(id) {
     const res = await api(`/api/disputes/${id}`);
     state.activeDisputeDetail = res;
-    const d = res.dispute, args = res.arguments || [], rulings = res.rulings || [], refs = res.reflections || [];
+    const d = res.dispute, args = res.arguments || [], rulings = res.rulings || [], refs = res.reflections || [], matchingContracts = res.matching_contracts || [];
     if (state.activeRulingIdx >= rulings.length) state.activeRulingIdx = 0;
+
+    const wizardHtml = `<div class="wizard-steps">
+      <div class="wizard-step done">1. 定焦议题</div>
+      <div class="wizard-step ${!d.blind_mode || d.blind_unlocked ? "done" : "active"}">2. 双盲各自陈述</div>
+      <div class="wizard-step ${d.is_sealed || rulings.length ? "done" : (d.blind_unlocked && args.length ? "active" : "")}">3. 事实对齐</div>
+      <div class="wizard-step ${d.is_sealed ? "done" : (rulings.length ? "active" : "")}">4. AI 边界裁决</div>
+      <div class="wizard-step ${d.is_sealed ? "done" : (rulings.length ? "active" : "")}">5. 签字翻篇立契约</div>
+    </div>`;
+
+    const contractHintHtml = matchingContracts.length
+      ? `<div class="notice" style="font-size:12px;margin-bottom:10px;"><strong>📜 本类目已有生效家庭契约：</strong>${matchingContracts.map((c) => `<div>• <strong>${esc(c.title)}</strong>：若 ${esc(c.if_trigger)} → 则 ${esc(c.then_rule)}</div>`).join("")}</div>` : "";
+
+    const agreedArgs = args.filter((a) => a.fact_ack_status === "agreed"), disputedOrPending = args.filter((a) => a.fact_ack_status !== "agreed");
+    const consensusHtml = d.blind_unlocked
+      ? `<div class="consensus-strip"><div class="consensus-box"><strong style="color:var(--ok,#16a34a);">✓ 已对齐事实 (${agreedArgs.length})</strong><div class="muted" style="margin-top:4px;">${agreedArgs.length ? agreedArgs.map((a) => esc(a.title)).join(" · ") : "尚无双方确认一致的事实"}</div></div><div class="consensus-box"><strong style="color:var(--gold,#d97706);">⚡ 待核查焦点 (${disputedOrPending.length})</strong><div class="muted" style="margin-top:4px;">${disputedOrPending.length ? disputedOrPending.map((a) => esc(a.title)).join(" · ") : "已全部对齐"}</div></div></div>` : "";
+
+    const blindBannerHtml = d.blind_mode && !d.blind_unlocked
+      ? `<div class="notice" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;"><div><strong>🙈 双盲冷静陈述中</strong>：对方已写 ${d.hidden_opponent_count || 0} 条道理（暂隐藏内容）。状态：${esc(d.side_a_label)} ${d.side_a_ready ? "已亮牌✓" : "整理中"} · ${esc(d.side_b_label)} ${d.side_b_ready ? "已亮牌✓" : "整理中"}</div><button class="btn btn-primary btn-sm" onclick="window.__homeos.markDisputeReady()" type="button">整理完毕 · 亮牌对齐</button></div>` : "";
+
+    const ackBadge = (a) => a.fact_ack_status === "agreed" ? `<span class="badge ok">✓ 认可事实</span>` : (a.fact_ack_status === "disputed" ? `<span class="badge danger" title="${esc(a.fact_ack_note || "")}">✗ 有异议:${esc(a.fact_ack_note || "")}</span>` : `<span class="badge">待核验</span>`);
+
     const renderArgs = (list) => list.length ? list.map((a) => {
       const mem = memberByIdOrName(a.author_user_id, a.author_name);
       const av = renderAvatarHtml(mem?.avatar, a.author_name, mem?.gender || (a.party_side === "side_b" ? "female" : "male"), "avatar-xs");
-      return `<div class="arg-card"><div style="display:flex;justify-content:space-between;"><strong>${esc(a.title)}</strong><span class="badge">${esc(ARG_TYPE_LABEL[a.arg_type] || a.arg_type)} · 权重${a.weight_claim}</span></div><div style="font-size:13px;margin:6px 0;">${esc(a.content)}</div><div style="display:flex;justify-content:space-between;font-size:11px;" class="muted"><span style="display:inline-flex;align-items:center;gap:5px;">${av}提出：${esc(a.author_name)}</span>${a.can_edit ? `<div class="btn-group"><button class="btn btn-ghost btn-sm" onclick="window.__homeos.editArg(${a.id})" type="button">编辑</button><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteArg(${a.id})" type="button">删除</button></div>` : `<span>（对方陈述只读）</span>`}</div></div>`;
-    }).join("") : `<div class="muted" style="font-size:13px;">暂未提交道理</div>`;
+      const refsHtml = (a.refs && a.refs.length) ? `<div class="ref-chip-list">${a.refs.map((r, idx) => `<button type="button" class="ref-chip" onclick="window.__homeos.previewRefChip(${a.id}, ${idx})">📎 ${esc(r.label)}</button>`).join("")}</div>` : "";
+      const ackBtns = !d.is_sealed && a.can_ack ? `<div class="btn-group"><button class="btn btn-ghost btn-sm" onclick="window.__homeos.ackArgFact(${a.id}, 'agreed')" type="button">✓ 认可</button><button class="btn btn-ghost btn-sm" onclick="window.__homeos.ackArgFact(${a.id}, 'disputed')" type="button">✗ 异议</button></div>` : "";
+      return `<div class="arg-card"><div style="display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;"><strong>${esc(a.title)}</strong><div style="display:flex;gap:4px;">${ackBadge(a)}<span class="badge">${esc(ARG_TYPE_LABEL[a.arg_type] || a.arg_type)} · 权重${a.weight_claim}</span></div></div><div style="font-size:13px;margin:6px 0;white-space:pre-wrap;">${esc(a.content)}</div>${refsHtml}<div style="display:flex;justify-content:space-between;font-size:11px;gap:6px;flex-wrap:wrap;" class="muted"><span style="display:inline-flex;align-items:center;gap:5px;">${av}提出：${esc(a.author_name)}</span>${!d.is_sealed && a.can_edit ? `<div class="btn-group"><button class="btn btn-ghost btn-sm" onclick="window.__homeos.editArg(${a.id})" type="button">编辑</button><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteArg(${a.id})" type="button">删除</button></div>` : (ackBtns || `<span>${d.is_sealed ? "（已封存）" : "（对方陈述只读）"}</span>`)}</div></div>`;
+    }).join("") : `<div class="muted" style="font-size:13px;">${d.blind_mode && !d.blind_unlocked ? "双盲亮牌前仅显示己方陈述" : "暂未提交道理"}</div>`;
     const r = rulings[state.activeRulingIdx] || null;
     const vb = { accepted: `<span class="badge ok">采信</span>`, partial: `<span class="badge warn">部分采信</span>`, rejected: `<span class="badge danger">驳回</span>` };
     const cb = { compliant: `<span class="badge ok">合规</span>`, tense: `<span class="badge warn">紧绷</span>`, breached: `<span class="badge danger">越界</span>` };
@@ -1605,12 +1803,18 @@
       <div class="step-box"><div class="step-title">第 5 步 · 可执行动作与复盘日（${esc(r.review_date)}）</div><div style="font-size:12px;"><strong>${esc(d.side_a_label)}：</strong>${esc((r.action_items.side_a_actions || []).join("；"))}</div><div style="font-size:12px;"><strong>${esc(d.side_b_label)}：</strong>${esc((r.action_items.side_b_actions || []).join("；"))}</div><div style="font-size:12px;"><strong>规则沉淀：</strong>${esc(r.action_items.shared_rule_update)}</div></div>
     ` : `<div class="muted">点击「发起 AI 分步裁决」生成五步边界裁决书。</div>`;
 
+    const closureCardHtml = d.is_sealed
+      ? `<div class="card"><div class="card-header"><h3>🔒 争议已翻篇封存</h3><span class="sealed-stamp">已结案 · 不可再翻旧账</span></div><div class="muted" style="font-size:13px;">双方已签字确认结案，原论点已锁定不可篡改，并已沉淀至「已生效家庭契约墙」。</div></div>`
+      : `<div class="card"><div class="card-header"><h3>签字翻篇与「If-Then」家庭契约</h3><span class="badge">${esc(d.side_a_label)} ${d.side_a_closed ? "已签✓" : "待签"} · ${esc(d.side_b_label)} ${d.side_b_closed ? "已签✓" : "待签"}</span></div><div class="field-row"><label>契约标题</label><input id="close-contract-title" value="${esc(d.title)}约定" /></div><div class="field-row"><label>如果(触发)</label><input id="close-if-trigger" placeholder="如：单笔家庭非刚需支出超过 1000 元时" /></div><div class="field-row"><label>那么(执行)</label><input id="close-then-rule" placeholder="如：提前在 HomeOS 同步说明并经另一方确认后再付款" /></div><div style="display:flex;justify-content:flex-end;margin-top:8px;"><button class="btn btn-primary btn-sm" onclick="window.__homeos.signDisputeClose()" type="button">同意结案并翻篇签字</button></div></div>`;
+
     const refHtml = refs.length ? refs.map((f) => `<div class="arg-card"><div style="display:flex;justify-content:space-between;"><div><span class="badge ok">${esc(REFL_TYPE_LABEL[f.entry_type] || f.entry_type)}</span> <strong>${esc(f.author_name)}</strong></div><span class="muted" style="font-size:12px;">${esc(f.happened_on)} · 评分${f.outcome_rating}/5</span></div><div style="font-size:13px;margin:6px 0;">${esc(f.content)}</div>${f.can_delete ? `<button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteReflection(${f.id})" type="button">删除</button>` : ""}</div>`).join("") : `<div class="muted">尚无事后进展或反思记录。</div>`;
 
     $("dispute-detail-pane").innerHTML = `
-      <div class="card"><div class="card-header"><div><h3 style="margin:0;">${esc(d.title)}</h3><div class="muted" style="font-size:12px;">${esc(d.category)} · 当前身份：${esc(state.user.display_name)} (${esc(SIDE_LABEL[state.user.party_side] || state.user.party_side)})</div></div><div class="btn-group"><button class="btn btn-secondary btn-sm" onclick="window.__homeos.editDispute()" type="button">编辑</button><button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteDispute(${d.id})" type="button">删除</button></div></div><div style="font-size:13px;margin-bottom:6px;">${esc(d.summary || "")}</div><div class="notice" style="font-size:12px;"><strong>预设边界：</strong>${esc(d.boundary_rules || "尚未设定")}</div></div>
-      <div class="card"><div class="card-header"><h3>双方道理与证据陈列</h3><button class="btn btn-primary btn-sm" onclick="window.__homeos.openArgModal(null)" type="button">+ 添加我的道理</button></div><div class="two-col-grid" style="margin-bottom:0;"><div><h4 style="margin:0 0 8px;color:var(--accent);">${esc(d.side_a_label)}</h4>${renderArgs(args.filter((a) => a.party_side === "side_a"))}</div><div><h4 style="margin:0 0 8px;color:var(--gold);">${esc(d.side_b_label)}</h4>${renderArgs(args.filter((a) => a.party_side === "side_b"))}</div></div></div>
+      ${wizardHtml}${contractHintHtml}${blindBannerHtml}${consensusHtml}
+      <div class="card"><div class="card-header"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><h3 style="margin:0;">${esc(d.title)}</h3>${d.is_sealed ? `<span class="sealed-stamp">🔒 已翻篇</span>` : ""}</div><div class="btn-group">${!d.is_sealed ? `<button class="btn btn-secondary btn-sm" onclick="window.__homeos.editDispute()" type="button">编辑</button>` : ""}<button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteDispute(${d.id})" type="button">删除</button></div></div><div class="muted" style="font-size:12px;margin-bottom:6px;">${esc(d.category)} · 当前身份：${esc(state.user.display_name)} (${esc(SIDE_LABEL[state.user.party_side] || state.user.party_side)})</div><div style="font-size:13px;margin-bottom:6px;">${esc(d.summary || "")}</div><div class="notice" style="font-size:12px;"><strong>预设边界：</strong>${esc(d.boundary_rules || "尚未设定")}</div></div>
+      <div class="card"><div class="card-header"><h3>双方道理与证据陈列</h3>${!d.is_sealed ? `<button class="btn btn-primary btn-sm" onclick="window.__homeos.openArgModal(null)" type="button">+ 添加我的道理</button>` : ""}</div><div class="two-col-grid" style="margin-bottom:0;"><div><h4 style="margin:0 0 8px;color:var(--accent);">${esc(d.side_a_label)}</h4>${renderArgs(args.filter((a) => a.party_side === "side_a"))}</div><div><h4 style="margin:0 0 8px;color:var(--gold);">${esc(d.side_b_label)}</h4>${renderArgs(args.filter((a) => a.party_side === "side_b"))}</div></div></div>
       <div class="card"><div class="card-header"><h3>AI 五步边界裁决</h3><div class="btn-group"><select id="ai-profile-select" style="width:auto;"><option value="auto">智能默认(默认大模型优先)</option>${(state.llmProfiles || []).map((p) => `<option value="profile:${p.id}" ${p.is_default ? "selected" : ""}>${p.is_default ? "★ " : ""}${esc(p.name)} · ${esc(p.model_name)}</option>`).join("")}<option value="rules">内置五步规则引擎</option></select><button class="btn btn-primary btn-sm" onclick="window.__homeos.runAdjudicate()" type="button">发起 AI 分步裁决</button></div></div>${rHtml}</div>
+      ${closureCardHtml}
       <div class="card"><div class="card-header"><h3>事后进展追踪与复盘反思</h3><button class="btn btn-secondary btn-sm" onclick="window.__homeos.openReflectionModal()" type="button">+ 补充进展 / 反思</button></div>${refHtml}</div>
     `;
   }
@@ -1906,10 +2110,11 @@
        <div class="field-row"><label>状态</label><select id="m-dp-s">${[["open","待裁决"],["ruled","已裁决"],["resolved","已解决"],["archived","已归档"]].map(([k,v]) => `<option value="${k}" ${existing?.status === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
        <div class="field-row"><label>甲方称呼</label><input id="m-dp-a" required value="${esc(existing?.side_a_label || "甲方")}" /></div>
        <div class="field-row"><label>乙方称呼</label><input id="m-dp-b" required value="${esc(existing?.side_b_label || "乙方")}" /></div>
+       <div class="field-row"><label>双盲冷静期</label><label style="display:flex;align-items:center;gap:6px;font-weight:normal;"><input id="m-dp-blind" type="checkbox" ${existing ? (existing.blind_mode ? "checked" : "") : "checked"} /> 开启双盲陈述（各自写完点击亮牌前互不可见）</label></div>
        <div class="field-row"><label>背景</label><textarea id="m-dp-sum" rows="3">${esc(existing?.summary || "")}</textarea></div>
        <div class="field-row"><label>预设边界</label><textarea id="m-dp-rules" rows="3">${esc(existing?.boundary_rules || "")}</textarea></div>`,
       async () => {
-        const p = { title: $("m-dp-t").value.trim(), category: $("m-dp-c").value.trim(), status: $("m-dp-s").value, side_a_label: $("m-dp-a").value.trim(), side_b_label: $("m-dp-b").value.trim(), summary: $("m-dp-sum").value.trim(), boundary_rules: $("m-dp-rules").value.trim() };
+        const p = { title: $("m-dp-t").value.trim(), category: $("m-dp-c").value.trim(), status: $("m-dp-s").value, side_a_label: $("m-dp-a").value.trim(), side_b_label: $("m-dp-b").value.trim(), blind_mode: $("m-dp-blind").checked, summary: $("m-dp-sum").value.trim(), boundary_rules: $("m-dp-rules").value.trim() };
         if (existing) await api(`/api/disputes/${existing.id}`, { method: "PUT", body: JSON.stringify(p) });
         else { const r = await api("/api/disputes", { method: "POST", body: JSON.stringify(p) }); state.activeDisputeId = r.id; }
         await renderDisputesTab();
@@ -1917,18 +2122,36 @@
   }
 
   function openArgModal(existing = null) {
+    if (state.activeDisputeDetail?.dispute?.is_sealed) { showToast("该争议已签字翻篇封存，禁止继续追加或修改旧论点", true); return; }
     const canChoose = state.user.party_side === "member" && !existing;
+    const existingRefs = existing?.refs || [];
+    let refCandidates = [];
     openModal(existing ? "修改道理" : "添加我的道理",
       `${canChoose ? `<div class="field-row"><label>所属方</label><select id="m-arg-side"><option value="side_a">甲方</option><option value="side_b">乙方</option></select></div>` : `<div class="notice" style="font-size:12px;">当前账号归属【${esc(SIDE_LABEL[state.user.party_side] || state.user.party_side)}】</div>`}
        <div class="field-row"><label>类型</label><select id="m-arg-type">${Object.entries(ARG_TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${existing?.arg_type === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
        <div class="field-row"><label>标题</label><input id="m-arg-t" required value="${esc(existing?.title || "")}" /></div>
+       <div class="field-row"><label>表达模板</label><div class="template-bar"><button type="button" class="btn btn-ghost btn-sm" id="tpl-fact-btn">+ 客观事实</button><button type="button" class="btn btn-ghost btn-sm" id="tpl-feel-btn">+ 感受与底线</button><button type="button" class="btn btn-ghost btn-sm" id="tpl-rule-btn">+ 期望规则</button></div></div>
        <div class="field-row"><label>具体依据</label><textarea id="m-arg-c" rows="4" required>${esc(existing?.content || "")}</textarea></div>
+       <div class="field-row"><label>引用站内证据</label><div id="m-arg-refs-box" class="ref-picker-box"><span class="muted" style="font-size:12px;">正在加载可引用账单/项目/契约...</span></div></div>
        <div class="field-row"><label>重要度</label><input id="m-arg-w" type="number" min="1" max="5" value="${existing?.weight_claim ?? 4}" /></div>`,
       async () => {
-        const p = { party_side: canChoose ? $("m-arg-side").value : null, arg_type: $("m-arg-type").value, title: $("m-arg-t").value.trim(), content: $("m-arg-c").value.trim(), weight_claim: Number($("m-arg-w").value || 3) };
+        const checkedRefs = Array.from(document.querySelectorAll("#m-arg-refs-box input[type=checkbox]:checked")).map((cb) => refCandidates[Number(cb.dataset.idx)]).filter(Boolean);
+        const p = { party_side: canChoose ? $("m-arg-side").value : null, arg_type: $("m-arg-type").value, title: $("m-arg-t").value.trim(), content: $("m-arg-c").value.trim(), weight_claim: Number($("m-arg-w").value || 3), refs: checkedRefs };
         await api(existing ? `/api/disputes/${state.activeDisputeId}/arguments/${existing.id}` : `/api/disputes/${state.activeDisputeId}/arguments`, { method: existing ? "PUT" : "POST", body: JSON.stringify(p) });
         await renderDisputesTab();
       });
+    const appendTpl = (txt) => { const el = $("m-arg-c"); if (!el) return; el.value = el.value.trim() ? `${el.value.trim()}\n${txt}` : txt; el.focus(); };
+    if ($("tpl-fact-btn")) $("tpl-fact-btn").onclick = () => appendTpl("【客观事实】时间/金额/原委：");
+    if ($("tpl-feel-btn")) $("tpl-feel-btn").onclick = () => appendTpl("【感受与底线】我的感受与不可退让的底线：");
+    if ($("tpl-rule-btn")) $("tpl-rule-btn").onclick = () => appendTpl("【期望规则】我希望今后同类情况双方按此执行：");
+    api(`/api/disputes/ref-candidates?dispute_id=${state.activeDisputeId}`).then((cand) => {
+      refCandidates = [...(cand.transactions || []), ...(cand.projects || []), ...(cand.contracts || []), ...(cand.arguments || [])];
+      const box = $("m-arg-refs-box");
+      if (!box) return;
+      box.innerHTML = refCandidates.length
+        ? refCandidates.map((r, idx) => `<label class="ref-picker-item"><input type="checkbox" data-idx="${idx}" ${existingRefs.some((er) => er.kind === r.kind && Number(er.ref_id) === Number(r.ref_id)) ? "checked" : ""} /><span>${esc(r.label)}</span></label>`).join("")
+        : `<span class="muted" style="font-size:12px;">暂无可引用站内证据</span>`;
+    }).catch(() => {});
   }
 
   function openReflectionModal() {
@@ -1982,6 +2205,11 @@
     testLlmProfile: async (id) => { try { showToast("测试连通性..."); const r = await api(`/api/llm/profiles/${id}/test`, { method: "POST" }); showToast(`成功 (${r.model_name}): ${r.reply}`); } catch (e) { showToast(e.message, true); } },
     deleteLlmProfile: async (id) => { try { await api(`/api/llm/profiles/${id}`, { method: "DELETE" }); showToast("已删除"); await renderSettings(); } catch (e) { showToast(e.message, true); } },
     deleteReflection: async (refId) => { try { await api(`/api/disputes/${state.activeDisputeId}/reflections/${refId}`, { method: "DELETE" }); await loadDisputeDetail(state.activeDisputeId); } catch (e) { showToast(e.message, true); } },
+    markDisputeReady: async () => { try { const r = await api(`/api/disputes/${state.activeDisputeId}/ready`, { method: "POST" }); showToast(r.blind_unlocked ? "双方均已亮牌！" : "已标记亮牌"); await renderDisputesTab(); } catch (e) { showToast(e.message, true); } },
+    ackArgFact: async (argId, status) => { let note = ""; if (status === "disputed") { note = prompt("请简述异议原因：") || ""; if (!note.trim()) return; } try { await api(`/api/disputes/${state.activeDisputeId}/arguments/${argId}/ack`, { method: "POST", body: JSON.stringify({ status, note: note.trim() }) }); await loadDisputeDetail(state.activeDisputeId); } catch (e) { showToast(e.message, true); } },
+    signDisputeClose: async () => { const contract_title = ($("close-contract-title")?.value || "").trim(), if_trigger = ($("close-if-trigger")?.value || "").trim(), then_rule = ($("close-then-rule")?.value || "").trim(); if (!if_trigger || !then_rule) { showToast("请填写完整契约条款", true); return; } try { const r = await api(`/api/disputes/${state.activeDisputeId}/close`, { method: "POST", body: JSON.stringify({ contract_title, if_trigger, then_rule }) }); showToast(r.is_sealed ? "已签字翻篇封存！" : "己方已签字"); await renderDisputesTab(); } catch (e) { showToast(e.message, true); } },
+    previewRefChip: (argId, refIdx) => { const refItem = (state.activeDisputeDetail?.arguments || []).find((a) => a.id === argId)?.refs?.[refIdx]; if (refItem) openModal("站内证据引用快照", `<div class="notice"><strong>${esc(refItem.label)}</strong></div><div style="font-size:13px;margin-top:8px;white-space:pre-wrap;">${esc(refItem.snapshot || "")}</div>`, async () => {}); },
+    archiveContract: async (cid) => { if (confirm("确认归档废止？")) try { await api(`/api/contracts/${cid}/archive`, { method: "PUT" }); await renderDisputesTab(); } catch (e) { showToast(e.message, true); } },
     runAdjudicate: async () => { try { const sel = $("ai-profile-select")?.value || "auto"; const payload = sel.startsWith("profile:") ? { engine: "llm", llm_profile_id: Number(sel.slice(8)) } : { engine: sel }; await api(`/api/disputes/${state.activeDisputeId}/adjudicate`, { method: "POST", body: JSON.stringify(payload) }); showToast("裁决书已生成"); await renderDisputesTab(); } catch (e) { showToast(e.message, true); } },
     openCreateMemberModal: () => {
       let picker = null;
@@ -2063,7 +2291,7 @@
     $("logout-btn").onclick = async () => { await api("/api/auth/logout", { method: "POST" }).catch(() => {}); state.remoteToken = ""; refreshAuthStatus(); };
     document.querySelectorAll("#main-nav .nav-item").forEach((b) => (b.onclick = () => switchTab(b.dataset.tab).catch((e) => showToast(e.message, true))));
     document.querySelectorAll("[data-goto]").forEach((b) => (b.onclick = () => switchTab(b.dataset.goto)));
-    ["finance", "invest", "decisions"].forEach((g) => $(`${g}-subtabs`).querySelectorAll(".subtab").forEach((b) => (b.onclick = () => switchSubtab(g, b.dataset.subtab))));
+    ["finance", "invest", "disputes", "decisions"].forEach((g) => $(`${g}-subtabs`).querySelectorAll(".subtab").forEach((b) => (b.onclick = () => switchSubtab(g, b.dataset.subtab))));
     $("tx-filter-btn").onclick = () => loadTransactions(); $("budget-refresh-btn").onclick = () => loadBudgets();
     $("new-account-btn").onclick = () => openAccountModal(null); $("new-tx-btn").onclick = openTxModal; $("new-budget-btn").onclick = openBudgetModal;
     $("new-holding-btn").onclick = () => openHoldingModal(null); $("new-trade-btn").onclick = openTradeModal; $("new-trade-btn-2").onclick = openTradeModal;

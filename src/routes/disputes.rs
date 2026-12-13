@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     Json,
 };
 use chrono::{Duration, Utc};
@@ -16,6 +16,16 @@ use crate::{
     state::AppState,
 };
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ArgumentRefItem {
+    pub kind: String,
+    #[serde(default)]
+    pub ref_id: i64,
+    pub label: String,
+    #[serde(default)]
+    pub snapshot: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct DisputeSummaryDto {
     pub id: i64,
@@ -26,6 +36,12 @@ pub struct DisputeSummaryDto {
     pub boundary_rules: String,
     pub side_a_label: String,
     pub side_b_label: String,
+    pub blind_mode: bool,
+    pub side_a_ready: bool,
+    pub side_b_ready: bool,
+    pub side_a_closed: bool,
+    pub side_b_closed: bool,
+    pub closed_at: String,
     pub side_a_count: i64,
     pub side_b_count: i64,
     pub rulings_count: i64,
@@ -46,7 +62,26 @@ pub struct DisputeArgumentDto {
     pub title: String,
     pub content: String,
     pub weight_claim: i64,
+    pub refs: Vec<ArgumentRefItem>,
+    pub fact_ack_status: String,
+    pub fact_ack_note: String,
     pub can_edit: bool,
+    pub can_ack: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct FamilyContractDto {
+    pub id: i64,
+    pub source_dispute_id: Option<i64>,
+    pub category: String,
+    pub title: String,
+    pub if_trigger: String,
+    pub then_rule: String,
+    pub agreed_by_a: bool,
+    pub agreed_by_b: bool,
+    pub status: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -133,6 +168,8 @@ pub struct DisputePayload {
     pub side_a_label: String,
     #[serde(default = "default_side_b_label")]
     pub side_b_label: String,
+    #[serde(default)]
+    pub blind_mode: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,6 +181,30 @@ pub struct ArgumentPayload {
     pub content: String,
     #[serde(default = "default_weight")]
     pub weight_claim: i64,
+    #[serde(default)]
+    pub refs: Vec<ArgumentRefItem>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FactAckPayload {
+    pub status: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CloseDisputePayload {
+    #[serde(default)]
+    pub contract_title: String,
+    #[serde(default)]
+    pub if_trigger: String,
+    #[serde(default)]
+    pub then_rule: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RefCandidateQuery {
+    pub dispute_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,14 +249,15 @@ fn default_progress() -> String {
     "progress".to_string()
 }
 
-fn ensure_dispute_in_family(
+fn ensure_dispute_state_in_family(
     conn: &Connection,
     dispute_id: i64,
     family_id: i64,
-) -> Result<(String, String, String, String, String, String, String), AppError> {
-    let row: Option<(i64, String, String, String, String, String, String, String)> = conn
+) -> Result<(String, String, String, String, String, String, String, bool, bool, bool, bool, bool, String), AppError> {
+    let row: Option<(i64, String, String, String, String, String, String, String, i64, i64, i64, i64, i64, String)> = conn
         .query_row(
-            "SELECT family_id, title, category, status, summary, boundary_rules, side_a_label, side_b_label
+            "SELECT family_id, title, category, status, summary, boundary_rules, side_a_label, side_b_label,
+                    blind_mode, side_a_ready, side_b_ready, side_a_closed, side_b_closed, closed_at
              FROM disputes WHERE id = ?1",
             params![dispute_id],
             |r| {
@@ -208,17 +270,70 @@ fn ensure_dispute_in_family(
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
                 ))
             },
         )
         .optional()?;
-    let Some((fid, title, category, status, summary, boundary_rules, side_a, side_b)) = row else {
+    let Some((fid, title, category, status, summary, boundary_rules, side_a, side_b, bm, ar, br, ac, bc, cat)) = row else {
         return Err(AppError::NotFound("争议事项不存在".to_string()));
     };
     if fid != family_id {
         return Err(AppError::Forbidden("无权访问其他家庭的争议数据".to_string()));
     }
+    Ok((title, category, status, summary, boundary_rules, side_a, side_b, bm != 0, ar != 0, br != 0, ac != 0, bc != 0, cat))
+}
+
+fn ensure_dispute_in_family(
+    conn: &Connection,
+    dispute_id: i64,
+    family_id: i64,
+) -> Result<(String, String, String, String, String, String, String), AppError> {
+    let (title, category, status, summary, boundary_rules, side_a, side_b, _, _, _, _, _, _) =
+        ensure_dispute_state_in_family(conn, dispute_id, family_id)?;
     Ok((title, category, status, summary, boundary_rules, side_a, side_b))
+}
+
+fn parse_refs_json(raw: &str) -> Vec<ArgumentRefItem> {
+    serde_json::from_str::<Vec<ArgumentRefItem>>(raw).unwrap_or_default()
+}
+
+fn load_matching_contracts(
+    conn: &Connection,
+    family_id: i64,
+    category: &str,
+) -> Result<Vec<FamilyContractDto>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, source_dispute_id, category, title, if_trigger, then_rule,
+                agreed_by_a, agreed_by_b, status, created_at, updated_at
+         FROM family_contracts
+         WHERE family_id = ?1 AND status = 'active'
+         ORDER BY CASE WHEN category = ?2 THEN 0 ELSE 1 END, id DESC
+         LIMIT 20",
+    )?;
+    let list = stmt
+        .query_map(params![family_id, category], |r| {
+            Ok(FamilyContractDto {
+                id: r.get(0)?,
+                source_dispute_id: r.get(1)?,
+                category: r.get(2)?,
+                title: r.get(3)?,
+                if_trigger: r.get(4)?,
+                then_rule: r.get(5)?,
+                agreed_by_a: r.get::<_, i64>(6)? != 0,
+                agreed_by_b: r.get::<_, i64>(7)? != 0,
+                status: r.get(8)?,
+                created_at: r.get(9)?,
+                updated_at: r.get(10)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(list)
 }
 
 fn parse_ruling_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DisputeRulingDto> {
@@ -275,7 +390,8 @@ pub async fn list_disputes(
         .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
     let mut stmt = db.prepare(
         "SELECT d.id, d.title, d.category, d.status, d.summary, d.boundary_rules,
-                d.side_a_label, d.side_b_label, d.created_at, d.updated_at,
+                d.side_a_label, d.side_b_label, d.blind_mode, d.side_a_ready, d.side_b_ready,
+                d.side_a_closed, d.side_b_closed, d.closed_at, d.created_at, d.updated_at,
                 (SELECT COUNT(*) FROM dispute_arguments a WHERE a.dispute_id = d.id AND a.party_side = 'side_a'),
                 (SELECT COUNT(*) FROM dispute_arguments a WHERE a.dispute_id = d.id AND a.party_side = 'side_b'),
                 (SELECT COUNT(*) FROM dispute_rulings r WHERE r.dispute_id = d.id),
@@ -294,12 +410,18 @@ pub async fn list_disputes(
             r.get::<_, String>(5)?,
             r.get::<_, String>(6)?,
             r.get::<_, String>(7)?,
-            r.get::<_, String>(8)?,
-            r.get::<_, String>(9)?,
-            r.get::<_, i64>(10)?,
-            r.get::<_, i64>(11)?,
-            r.get::<_, i64>(12)?,
-            r.get::<_, i64>(13)?,
+            r.get::<_, i64>(8)? != 0,
+            r.get::<_, i64>(9)? != 0,
+            r.get::<_, i64>(10)? != 0,
+            r.get::<_, i64>(11)? != 0,
+            r.get::<_, i64>(12)? != 0,
+            r.get::<_, String>(13)?,
+            r.get::<_, String>(14)?,
+            r.get::<_, String>(15)?,
+            r.get::<_, i64>(16)?,
+            r.get::<_, i64>(17)?,
+            r.get::<_, i64>(18)?,
+            r.get::<_, i64>(19)?,
         ))
     })?;
     let mut items = Vec::new();
@@ -313,6 +435,12 @@ pub async fn list_disputes(
             boundary_rules,
             side_a_label,
             side_b_label,
+            blind_mode,
+            side_a_ready,
+            side_b_ready,
+            side_a_closed,
+            side_b_closed,
+            closed_at,
             created_at,
             updated_at,
             side_a_count,
@@ -342,6 +470,12 @@ pub async fn list_disputes(
             boundary_rules,
             side_a_label,
             side_b_label,
+            blind_mode,
+            side_a_ready,
+            side_b_ready,
+            side_a_closed,
+            side_b_closed,
+            closed_at,
             side_a_count,
             side_b_count,
             rulings_count,
@@ -372,10 +506,11 @@ pub async fn create_dispute(
         .db
         .lock()
         .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
+    let blind_flag = if payload.blind_mode { 1 } else { 0 };
     db.execute(
         "INSERT INTO disputes
-         (family_id, title, category, status, summary, boundary_rules, side_a_label, side_b_label, created_by_user_id, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+         (family_id, title, category, status, summary, boundary_rules, side_a_label, side_b_label, blind_mode, created_by_user_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
         params![
             auth.family_id,
             title,
@@ -385,6 +520,7 @@ pub async fn create_dispute(
             payload.boundary_rules.trim(),
             payload.side_a_label.trim(),
             payload.side_b_label.trim(),
+            blind_flag,
             auth.user_id,
             now
         ],
@@ -423,8 +559,21 @@ pub async fn get_dispute_detail(
         .db
         .lock()
         .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
-    let (title, category, status, summary, boundary_rules, side_a_label, side_b_label) =
-        ensure_dispute_in_family(&db, id, auth.family_id)?;
+    let (
+        title,
+        category,
+        status,
+        summary,
+        boundary_rules,
+        side_a_label,
+        side_b_label,
+        blind_mode,
+        side_a_ready,
+        side_b_ready,
+        side_a_closed,
+        side_b_closed,
+        closed_at,
+    ) = ensure_dispute_state_in_family(&db, id, auth.family_id)?;
 
     let (created_at, updated_at): (String, String) = db.query_row(
         "SELECT created_at, updated_at FROM disputes WHERE id = ?1",
@@ -432,29 +581,55 @@ pub async fn get_dispute_detail(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
+    let blind_unlocked = !blind_mode || (side_a_ready && side_b_ready);
+    let mut hidden_opponent_count = 0_i64;
+
     let mut arg_stmt = db.prepare(
-        "SELECT id, dispute_id, author_user_id, author_name, party_side, arg_type, title, content, weight_claim, created_at, updated_at
+        "SELECT id, dispute_id, author_user_id, author_name, party_side, arg_type, title, content, weight_claim,
+                refs_json, fact_ack_status, fact_ack_note, created_at, updated_at
          FROM dispute_arguments WHERE dispute_id = ?1 ORDER BY id ASC",
     )?;
-    let arguments = arg_stmt
+    let raw_arguments = arg_stmt
         .query_map(params![id], |r| {
             let author_id: i64 = r.get(2)?;
+            let party_side: String = r.get(4)?;
+            let refs_raw: String = r.get(9)?;
             Ok(DisputeArgumentDto {
                 id: r.get(0)?,
                 dispute_id: r.get(1)?,
                 author_user_id: author_id,
                 author_name: r.get(3)?,
-                party_side: r.get(4)?,
+                party_side: party_side.clone(),
                 arg_type: r.get(5)?,
                 title: r.get(6)?,
                 content: r.get(7)?,
                 weight_claim: r.get(8)?,
-                can_edit: author_id == auth.user_id,
-                created_at: r.get(9)?,
-                updated_at: r.get(10)?,
+                refs: parse_refs_json(&refs_raw),
+                fact_ack_status: r.get(10)?,
+                fact_ack_note: r.get(11)?,
+                can_edit: author_id == auth.user_id && !(side_a_closed && side_b_closed),
+                can_ack: author_id != auth.user_id && blind_unlocked && !(side_a_closed && side_b_closed),
+                created_at: r.get(12)?,
+                updated_at: r.get(13)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+
+    let arguments: Vec<DisputeArgumentDto> = raw_arguments
+        .into_iter()
+        .map(|mut a| {
+            let is_opponent = a.author_user_id != auth.user_id && a.party_side != auth.party_side;
+            if !blind_unlocked && is_opponent {
+                hidden_opponent_count += 1;
+                a.arg_type = "masked".to_string();
+                a.title = "（对方正在冷静整理观点，双方亮牌后解锁）".to_string();
+                a.content = String::new();
+                a.refs.clear();
+                a.can_ack = false;
+            }
+            a
+        })
+        .collect();
 
     let mut rul_stmt = db.prepare(
         "SELECT id, dispute_id, round_no, engine, model_name,
@@ -490,6 +665,8 @@ pub async fn get_dispute_detail(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let matching_contracts = load_matching_contracts(&db, auth.family_id, &category)?;
+
     Ok(Json(serde_json::json!({
         "ok": true,
         "dispute": {
@@ -501,12 +678,22 @@ pub async fn get_dispute_detail(
             "boundary_rules": boundary_rules,
             "side_a_label": side_a_label,
             "side_b_label": side_b_label,
+            "blind_mode": blind_mode,
+            "side_a_ready": side_a_ready,
+            "side_b_ready": side_b_ready,
+            "blind_unlocked": blind_unlocked,
+            "hidden_opponent_count": hidden_opponent_count,
+            "side_a_closed": side_a_closed,
+            "side_b_closed": side_b_closed,
+            "is_sealed": side_a_closed && side_b_closed,
+            "closed_at": closed_at,
             "created_at": created_at,
             "updated_at": updated_at
         },
         "arguments": arguments,
         "rulings": rulings,
-        "reflections": reflections
+        "reflections": reflections,
+        "matching_contracts": matching_contracts
     })))
 }
 
@@ -654,11 +841,18 @@ pub async fn add_argument(
         .db
         .lock()
         .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
-    ensure_dispute_in_family(&db, dispute_id, auth.family_id)?;
+    let (_, _, _, _, _, _, _, _, _, _, ac, bc, _) =
+        ensure_dispute_state_in_family(&db, dispute_id, auth.family_id)?;
+    if ac && bc {
+        return Err(AppError::Conflict(
+            "该争议已双方签字翻篇封存，禁止再追加旧账论点；如需调整规则请发起新契约修订".to_string(),
+        ));
+    }
+    let refs_json = serde_json::to_string(&payload.refs).unwrap_or_else(|_| "[]".to_string());
     db.execute(
         "INSERT INTO dispute_arguments
-         (dispute_id, author_user_id, author_name, party_side, arg_type, title, content, weight_claim, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+         (dispute_id, author_user_id, author_name, party_side, arg_type, title, content, weight_claim, refs_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
         params![
             dispute_id,
             auth.user_id,
@@ -668,6 +862,7 @@ pub async fn add_argument(
             title,
             content,
             weight_claim,
+            refs_json,
             now
         ],
     )?;
@@ -719,7 +914,13 @@ pub async fn update_argument(
         .db
         .lock()
         .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
-    ensure_dispute_in_family(&db, dispute_id, auth.family_id)?;
+    let (_, _, _, _, _, _, _, _, _, _, ac, bc, _) =
+        ensure_dispute_state_in_family(&db, dispute_id, auth.family_id)?;
+    if ac && bc {
+        return Err(AppError::Conflict(
+            "该争议已双方签字翻篇封存，禁止修改旧账论点".to_string(),
+        ));
+    }
     let old_row: Option<(i64, String, String, String, i64)> = db
         .query_row(
             "SELECT author_user_id, arg_type, title, content, weight_claim FROM dispute_arguments WHERE id = ?1 AND dispute_id = ?2",
@@ -735,6 +936,7 @@ pub async fn update_argument(
             "仅允许修改本人账号提交的道理，禁止篡改对方陈述".to_string(),
         ));
     }
+    let refs_json = serde_json::to_string(&payload.refs).unwrap_or_else(|_| "[]".to_string());
     let before = serde_json::json!({
         "id": arg_id,
         "arg_type": old_type,
@@ -744,9 +946,9 @@ pub async fn update_argument(
     });
     db.execute(
         "UPDATE dispute_arguments
-         SET arg_type = ?1, title = ?2, content = ?3, weight_claim = ?4, updated_at = ?5
-         WHERE id = ?6",
-        params![arg_type, title, content, weight_claim, now, arg_id],
+         SET arg_type = ?1, title = ?2, content = ?3, weight_claim = ?4, refs_json = ?5, updated_at = ?6
+         WHERE id = ?7",
+        params![arg_type, title, content, weight_claim, refs_json, now, arg_id],
     )?;
     let after = serde_json::json!({
         "id": arg_id,
@@ -954,7 +1156,440 @@ struct AdjudicateContext {
     side_b_label: String,
     arguments: Vec<DisputeArgumentDto>,
     reflections: Vec<DisputeReflectionDto>,
+    matching_contracts: Vec<FamilyContractDto>,
     llm_config: Option<ResolvedLlmConfig>,
+}
+
+pub async fn mark_side_ready(
+    State(state): State<AppState>,
+    auth: AuthSession,
+    Path(dispute_id): Path<i64>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let now = Utc::now().to_rfc3339();
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
+    let (title, _, _, _, _, _, _, _, mut ar, mut br, _, _, _) =
+        ensure_dispute_state_in_family(&db, dispute_id, auth.family_id)?;
+
+    let col = if auth.party_side == "side_b" {
+        br = true;
+        "side_b_ready"
+    } else {
+        ar = true;
+        "side_a_ready"
+    };
+    db.execute(
+        &format!("UPDATE disputes SET {col} = 1, updated_at = ?1 WHERE id = ?2"),
+        params![now, dispute_id],
+    )?;
+    let snap = serde_json::json!({ "side_a_ready": ar, "side_b_ready": br });
+    record_history(
+        &db,
+        &auth,
+        "dispute",
+        dispute_id,
+        "dispute",
+        dispute_id,
+        "ready",
+        &format!("争议「{title}」{} 完成整理并亮牌", auth.display_name),
+        None,
+        Some(&snap),
+    )?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "side_a_ready": ar,
+        "side_b_ready": br,
+        "blind_unlocked": ar && br
+    })))
+}
+
+pub async fn ack_argument_fact(
+    State(state): State<AppState>,
+    auth: AuthSession,
+    Path((dispute_id, arg_id)): Path<(i64, i64)>,
+    Json(payload): Json<FactAckPayload>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let status = match payload.status.trim() {
+        "agreed" => "agreed",
+        "disputed" => "disputed",
+        "pending" => "pending",
+        _ => return Err(AppError::BadRequest("事实核对状态仅支持 agreed / disputed".to_string())),
+    };
+    let note = payload.note.trim();
+    if status == "disputed" && note.is_empty() {
+        return Err(AppError::BadRequest("选择「对事实有异议」时请说明客观异议依据".to_string()));
+    }
+    let now = Utc::now().to_rfc3339();
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
+    let (_, _, _, _, _, _, _, _, _, _, ac, bc, _) =
+        ensure_dispute_state_in_family(&db, dispute_id, auth.family_id)?;
+    if ac && bc {
+        return Err(AppError::Conflict("该争议已签字翻篇封存，禁止修改事实核对状态".to_string()));
+    }
+    let row: Option<(i64, String, String)> = db
+        .query_row(
+            "SELECT author_user_id, title, fact_ack_status FROM dispute_arguments WHERE id = ?1 AND dispute_id = ?2",
+            params![arg_id, dispute_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((author_id, arg_title, old_ack)) = row else {
+        return Err(AppError::NotFound("论点不存在".to_string()));
+    };
+    if author_id == auth.user_id {
+        return Err(AppError::Forbidden("只能由对方账号对您提交的事实进行确认或提出异议".to_string()));
+    }
+    db.execute(
+        "UPDATE dispute_arguments
+         SET fact_ack_status = ?1, fact_ack_note = ?2, fact_ack_by_user_id = ?3, updated_at = ?4
+         WHERE id = ?5",
+        params![status, note, auth.user_id, now, arg_id],
+    )?;
+    let before = serde_json::json!({ "fact_ack_status": old_ack });
+    let after = serde_json::json!({ "fact_ack_status": status, "fact_ack_note": note });
+    record_history(
+        &db,
+        &auth,
+        "dispute_argument",
+        arg_id,
+        "dispute",
+        dispute_id,
+        "ack_fact",
+        &format!("对论点「{arg_title}」事实核对：{status}"),
+        Some(&before),
+        Some(&after),
+    )?;
+    Ok(Json(serde_json::json!({ "ok": true, "fact_ack_status": status })))
+}
+
+pub async fn sign_closure_and_contract(
+    State(state): State<AppState>,
+    auth: AuthSession,
+    Path(dispute_id): Path<i64>,
+    Json(payload): Json<CloseDisputePayload>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let now = Utc::now().to_rfc3339();
+    let mut db = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
+    let tx = db.transaction()?;
+    let (title, category, _, _, boundary_rules, _, _, _, _, _, mut ac, mut bc, _) =
+        ensure_dispute_state_in_family(&tx, dispute_id, auth.family_id)?;
+
+    let col = if auth.party_side == "side_b" {
+        bc = true;
+        "side_b_closed"
+    } else {
+        ac = true;
+        "side_a_closed"
+    };
+    let both_closed = ac && bc;
+    if both_closed {
+        tx.execute(
+            &format!("UPDATE disputes SET {col} = 1, status = 'resolved', closed_at = ?1, updated_at = ?1 WHERE id = ?2"),
+            params![now, dispute_id],
+        )?;
+    } else {
+        tx.execute(
+            &format!("UPDATE disputes SET {col} = 1, updated_at = ?1 WHERE id = ?2"),
+            params![now, dispute_id],
+        )?;
+    }
+
+    let c_title = if payload.contract_title.trim().is_empty() {
+        format!("{title} — 翻篇约定")
+    } else {
+        payload.contract_title.trim().to_string()
+    };
+    let c_rule = payload.then_rule.trim();
+    let mut contract_id: Option<i64> = None;
+
+    let existing_cid: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM family_contracts WHERE source_dispute_id = ?1 AND family_id = ?2 LIMIT 1",
+            params![dispute_id, auth.family_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    if let Some(cid) = existing_cid {
+        if !c_rule.is_empty() {
+            tx.execute(
+                "UPDATE family_contracts
+                 SET title = ?1, if_trigger = ?2, then_rule = ?3, agreed_by_a = ?4, agreed_by_b = ?5,
+                     status = CASE WHEN ?4 = 1 AND ?5 = 1 THEN 'active' ELSE status END, updated_at = ?6
+                 WHERE id = ?7",
+                params![
+                    c_title,
+                    payload.if_trigger.trim(),
+                    c_rule,
+                    if ac { 1 } else { 0 },
+                    if bc { 1 } else { 0 },
+                    now,
+                    cid
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE family_contracts
+                 SET agreed_by_a = ?1, agreed_by_b = ?2,
+                     status = CASE WHEN ?1 = 1 AND ?2 = 1 THEN 'active' ELSE status END, updated_at = ?3
+                 WHERE id = ?4",
+                params![if ac { 1 } else { 0 }, if bc { 1 } else { 0 }, now, cid],
+            )?;
+        }
+        contract_id = Some(cid);
+    } else if !c_rule.is_empty() || both_closed {
+        let final_rule = if !c_rule.is_empty() {
+            c_rule.to_string()
+        } else if !boundary_rules.trim().is_empty() {
+            boundary_rules.clone()
+        } else {
+            format!("围绕「{title}」已达成一致并翻篇，不再旧事重提")
+        };
+        let final_trigger = if payload.if_trigger.trim().is_empty() {
+            format!("再次遇到「{category}」同类情形时")
+        } else {
+            payload.if_trigger.trim().to_string()
+        };
+        tx.execute(
+            "INSERT INTO family_contracts
+             (family_id, source_dispute_id, category, title, if_trigger, then_rule, agreed_by_a, agreed_by_b, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?9)",
+            params![
+                auth.family_id,
+                dispute_id,
+                category,
+                c_title,
+                final_trigger,
+                final_rule,
+                if ac { 1 } else { 0 },
+                if bc { 1 } else { 0 },
+                now
+            ],
+        )?;
+        contract_id = Some(tx.last_insert_rowid());
+    }
+
+    let snap = serde_json::json!({
+        "side_a_closed": ac,
+        "side_b_closed": bc,
+        "is_sealed": both_closed,
+        "contract_id": contract_id
+    });
+    record_history(
+        &tx,
+        &auth,
+        "dispute",
+        dispute_id,
+        "dispute",
+        dispute_id,
+        if both_closed { "seal_close" } else { "sign_close" },
+        &format!(
+            "争议「{title}」{} 签字同意翻篇{}",
+            auth.display_name,
+            if both_closed { "（双方双签，已封存禁止再揭老底）" } else { "" }
+        ),
+        None,
+        Some(&snap),
+    )?;
+    tx.commit()?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "side_a_closed": ac,
+        "side_b_closed": bc,
+        "is_sealed": both_closed,
+        "contract_id": contract_id
+    })))
+}
+
+pub async fn list_ref_candidates(
+    State(state): State<AppState>,
+    auth: AuthSession,
+    Query(query): Query<RefCandidateQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
+
+    let mut tx_stmt = db.prepare(
+        "SELECT id, tx_type, category, amount_cents, occurred_on, merchant
+         FROM transactions ORDER BY occurred_on DESC, id DESC LIMIT 20",
+    )?;
+    let transactions = tx_stmt
+        .query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            let tx_type: String = r.get(1)?;
+            let cat: String = r.get(2)?;
+            let amt: i64 = r.get(3)?;
+            let date: String = r.get(4)?;
+            let merch: String = r.get(5)?;
+            let yuan = (amt as f64) / 100.0;
+            Ok(ArgumentRefItem {
+                kind: "transaction".to_string(),
+                ref_id: id,
+                label: format!("流水#{id}: {date} {cat} ¥{yuan:.2}"),
+                snapshot: format!("{tx_type} | {date} | {cat} | ¥{yuan:.2} | {merch}"),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut pj_stmt = db.prepare(
+        "SELECT id, title, status, progress_pct, owner_name, reviewer_name
+         FROM family_projects WHERE family_id = ?1 ORDER BY id DESC LIMIT 20",
+    )?;
+    let projects = pj_stmt
+        .query_map(params![auth.family_id], |r| {
+            let id: i64 = r.get(0)?;
+            let title: String = r.get(1)?;
+            let status: String = r.get(2)?;
+            let pct: i64 = r.get(3)?;
+            let owner: String = r.get(4)?;
+            let rev: String = r.get(5)?;
+            Ok(ArgumentRefItem {
+                kind: "project".to_string(),
+                ref_id: id,
+                label: format!("项目#{id}: {title} ({pct}%)"),
+                snapshot: format!("状态={status} | 进度={pct}% | 负责={owner} | 复核={rev}"),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let contracts = load_matching_contracts(&db, auth.family_id, "")?
+        .into_iter()
+        .map(|c| ArgumentRefItem {
+            kind: "contract".to_string(),
+            ref_id: c.id,
+            label: format!("契约#{}: {}", c.id, c.title),
+            snapshot: format!("触发：{} => 规则：{}", c.if_trigger, c.then_rule),
+        })
+        .collect::<Vec<_>>();
+
+    let mut arguments = Vec::new();
+    if let Some(did) = query.dispute_id {
+        if let Ok((_, _, _, _, _, _, _, blind_mode, ar, br, _, _, _)) =
+            ensure_dispute_state_in_family(&db, did, auth.family_id)
+        {
+            let unlocked = !blind_mode || (ar && br);
+            let mut astmt = db.prepare(
+                "SELECT id, author_user_id, party_side, author_name, title, content
+                 FROM dispute_arguments WHERE dispute_id = ?1 ORDER BY id ASC",
+            )?;
+            let rows = astmt
+                .query_map(params![did], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (aid, uid, side, aname, atitle, acontent) in rows {
+                if !unlocked && uid != auth.user_id && side != auth.party_side {
+                    continue;
+                }
+                arguments.push(ArgumentRefItem {
+                    kind: "argument".to_string(),
+                    ref_id: aid,
+                    label: format!("回应观点#{aid}: {atitle} ({aname})"),
+                    snapshot: acontent.chars().take(120).collect(),
+                });
+            }
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "transactions": transactions,
+        "projects": projects,
+        "contracts": contracts,
+        "arguments": arguments
+    })))
+}
+
+pub async fn list_contracts(
+    State(state): State<AppState>,
+    auth: AuthSession,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
+    let mut stmt = db.prepare(
+        "SELECT id, source_dispute_id, category, title, if_trigger, then_rule,
+                agreed_by_a, agreed_by_b, status, created_at, updated_at
+         FROM family_contracts WHERE family_id = ?1 ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, id DESC",
+    )?;
+    let items = stmt
+        .query_map(params![auth.family_id], |r| {
+            Ok(FamilyContractDto {
+                id: r.get(0)?,
+                source_dispute_id: r.get(1)?,
+                category: r.get(2)?,
+                title: r.get(3)?,
+                if_trigger: r.get(4)?,
+                then_rule: r.get(5)?,
+                agreed_by_a: r.get::<_, i64>(6)? != 0,
+                agreed_by_b: r.get::<_, i64>(7)? != 0,
+                status: r.get(8)?,
+                created_at: r.get(9)?,
+                updated_at: r.get(10)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(serde_json::json!({ "ok": true, "items": items })))
+}
+
+pub async fn archive_contract(
+    State(state): State<AppState>,
+    auth: AuthSession,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let now = Utc::now().to_rfc3339();
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
+    let fid: Option<i64> = db
+        .query_row(
+            "SELECT family_id FROM family_contracts WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(fid) = fid else {
+        return Err(AppError::NotFound("契约不存在".to_string()));
+    };
+    if fid != auth.family_id {
+        return Err(AppError::Forbidden("无权操作其他家庭契约".to_string()));
+    }
+    db.execute(
+        "UPDATE family_contracts SET status = 'superseded', updated_at = ?1 WHERE id = ?2",
+        params![now, id],
+    )?;
+    record_history(
+        &db,
+        &auth,
+        "family_contract",
+        id,
+        "",
+        0,
+        "archive",
+        &format!("归档家庭契约 #{id}"),
+        None,
+        None,
+    )?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 pub async fn adjudicate_dispute(
@@ -975,16 +1610,23 @@ pub async fn adjudicate_dispute(
             .db
             .lock()
             .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
-        let (title, category, _status, summary, boundary_rules, side_a_label, side_b_label) =
-            ensure_dispute_in_family(&db, dispute_id, auth.family_id)?;
+        let (title, category, _status, summary, boundary_rules, side_a_label, side_b_label, blind_mode, ar, br, _, _, _) =
+            ensure_dispute_state_in_family(&db, dispute_id, auth.family_id)?;
+        if blind_mode && !(ar && br) {
+            return Err(AppError::BadRequest(
+                "当前处于双盲冷静整理期，请双方先各自点击「整理完毕·亮牌」后再发起 AI 裁决".to_string(),
+            ));
+        }
 
         let mut arg_stmt = db.prepare(
-            "SELECT id, dispute_id, author_user_id, author_name, party_side, arg_type, title, content, weight_claim, created_at, updated_at
+            "SELECT id, dispute_id, author_user_id, author_name, party_side, arg_type, title, content, weight_claim,
+                    refs_json, fact_ack_status, fact_ack_note, created_at, updated_at
              FROM dispute_arguments WHERE dispute_id = ?1 ORDER BY id ASC",
         )?;
         let arguments = arg_stmt
             .query_map(params![dispute_id], |r| {
                 let author_id: i64 = r.get(2)?;
+                let refs_raw: String = r.get(9)?;
                 Ok(DisputeArgumentDto {
                     id: r.get(0)?,
                     dispute_id: r.get(1)?,
@@ -995,9 +1637,13 @@ pub async fn adjudicate_dispute(
                     title: r.get(6)?,
                     content: r.get(7)?,
                     weight_claim: r.get(8)?,
+                    refs: parse_refs_json(&refs_raw),
+                    fact_ack_status: r.get(10)?,
+                    fact_ack_note: r.get(11)?,
                     can_edit: author_id == auth.user_id,
-                    created_at: r.get(9)?,
-                    updated_at: r.get(10)?,
+                    can_ack: author_id != auth.user_id,
+                    created_at: r.get(12)?,
+                    updated_at: r.get(13)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1031,6 +1677,7 @@ pub async fn adjudicate_dispute(
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let matching_contracts = load_matching_contracts(&db, auth.family_id, &category)?;
         let llm_config = if requested_engine == "rules" {
             None
         } else {
@@ -1046,6 +1693,7 @@ pub async fn adjudicate_dispute(
             side_b_label,
             arguments,
             reflections,
+            matching_contracts,
             llm_config,
         }
     };
@@ -1322,11 +1970,21 @@ fn run_boundary_rule_engine(ctx: &AdjudicateContext) -> LlmRulingOutput {
                 b_objective_cnt += 1;
                 side_b_facts.push(format!("{}：{}", arg.title, arg.content));
             }
-            let bonus = if mentions_boundary { 1.35 } else { 1.0 };
+            let ref_bonus = if arg.refs.is_empty() { 1.0 } else { 1.25 };
+            let ack_bonus = match arg.fact_ack_status.as_str() {
+                "agreed" => 1.30,
+                "disputed" => 0.85,
+                _ => 1.0,
+            };
+            let bonus = (if mentions_boundary { 1.35 } else { 1.0 }) * ref_bonus * ack_bonus;
             (
                 "accepted",
-                if mentions_boundary {
+                if arg.fact_ack_status == "agreed" {
+                    "双方已核对属实的事实/证据（或附带站内实证引用），可信度高，予以采信。"
+                } else if mentions_boundary {
                     "命中双方预设边界规则且具备具体事实/成本支撑，予以采信。"
+                } else if !arg.refs.is_empty() {
+                    "挂载了站内客观引用凭证并提供了具体依据，予以采信。"
                 } else {
                     "提供了具体的客观事实、成本影响或底线依据，逻辑成立，予以采信。"
                 },
@@ -1516,13 +2174,16 @@ async fn call_llm_adjudicator(
         .map_err(|e| AppError::Internal(e.to_string()))?;
     let refs_json = serde_json::to_string_pretty(&ctx.reflections)
         .map_err(|e| AppError::Internal(e.to_string()))?;
+    let contracts_json = serde_json::to_string_pretty(&ctx.matching_contracts)
+        .map_err(|e| AppError::Internal(e.to_string()))?;
 
-    let system_prompt = r#"你是 HomeOS 家庭理性边界裁判 AI。你的核心职责是「分步骤严格判断是非边界，严禁和稀泥、严禁各打五十大板」。
+    let system_prompt = r#"你是 HomeOS 家庭理性边界裁判 AI。你的核心职责是「分步骤严格判断是非边界，严禁和稀泥、严禁各打五十大板，一次把问题搞清楚，并严防揭老底」。
 强制约束：
 1. 必须严格输出合法 JSON，不要包含 markdown 代码块或额外文本。
 2. 禁止输出 50/50 或接近平均的模糊结论：ratio_side_a + ratio_side_b 必须等于 100，且 |ratio_side_a - ratio_side_b| >= 10。
 3. 必须对双方提交的每一条 argument_id 逐一给出 verdict（只能是 "accepted"、"partial" 或 "rejected"）及清晰理由。
-4. 区分客观事实/事前约定/经济承受力与纯粹情绪宣泄：情感值得被看见，但不能用于绑架原则边界。
+4. 优先采信 fact_ack_status == "agreed"（双方已对齐事实）以及挂载了 refs 站内客观引用凭证的论据；对于翻旧账/揭老底攻击已翻篇事件、或纯情绪宣泄，必须明确指出并予以驳回。
+5. action_items.shared_rule_update 必须给出可直接写入家庭契约墙的「如果…那么…（If-Then）」防复发规则。
 JSON Schema:
 {
   "step1_facts_emotions": {
@@ -1551,13 +2212,14 @@ JSON Schema:
 }"#;
 
     let user_prompt = format!(
-        "争议标题：{}\n类别：{}\n背景摘要：{}\n双方预设边界规则：{}\n甲方标签：{}\n乙方标签：{}\n\n双方道理列表（JSON）：\n{}\n\n已有进展与反思（JSON）：\n{}",
+        "争议标题：{}\n类别：{}\n背景摘要：{}\n双方预设边界规则：{}\n甲方标签：{}\n乙方标签：{}\n\n已生效家庭契约（JSON，防止重复争吵）：\n{}\n\n双方道理列表（JSON，含 refs 引用与 fact_ack_status 事实核对状态）：\n{}\n\n已有进展与反思（JSON）：\n{}",
         ctx.title,
         ctx.category,
         ctx.summary,
         ctx.boundary_rules,
         ctx.side_a_label,
         ctx.side_b_label,
+        contracts_json,
         args_json,
         refs_json
     );

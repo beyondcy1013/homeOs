@@ -188,6 +188,12 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             boundary_rules TEXT NOT NULL DEFAULT '',
             side_a_label TEXT NOT NULL DEFAULT '甲方',
             side_b_label TEXT NOT NULL DEFAULT '乙方',
+            blind_mode INTEGER NOT NULL DEFAULT 0,
+            side_a_ready INTEGER NOT NULL DEFAULT 0,
+            side_b_ready INTEGER NOT NULL DEFAULT 0,
+            side_a_closed INTEGER NOT NULL DEFAULT 0,
+            side_b_closed INTEGER NOT NULL DEFAULT 0,
+            closed_at TEXT NOT NULL DEFAULT '',
             created_by_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -205,11 +211,32 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             title TEXT NOT NULL,
             content TEXT NOT NULL,
             weight_claim INTEGER NOT NULL DEFAULT 3,
+            refs_json TEXT NOT NULL DEFAULT '[]',
+            fact_ack_status TEXT NOT NULL DEFAULT 'pending',
+            fact_ack_note TEXT NOT NULL DEFAULT '',
+            fact_ack_by_user_id INTEGER,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
 
         CREATE INDEX IF NOT EXISTS idx_dispute_args_dispute ON dispute_arguments(dispute_id);
+
+        CREATE TABLE IF NOT EXISTS family_contracts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            family_id INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+            source_dispute_id INTEGER REFERENCES disputes(id) ON DELETE SET NULL,
+            category TEXT NOT NULL DEFAULT '家庭规则',
+            title TEXT NOT NULL,
+            if_trigger TEXT NOT NULL DEFAULT '',
+            then_rule TEXT NOT NULL,
+            agreed_by_a INTEGER NOT NULL DEFAULT 0,
+            agreed_by_b INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_family_contracts_family ON family_contracts(family_id);
 
         CREATE TABLE IF NOT EXISTS dispute_rulings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -386,6 +413,24 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         "avatar",
         "TEXT NOT NULL DEFAULT ''",
     )?;
+    for (col, def) in [
+        ("blind_mode", "INTEGER NOT NULL DEFAULT 0"),
+        ("side_a_ready", "INTEGER NOT NULL DEFAULT 0"),
+        ("side_b_ready", "INTEGER NOT NULL DEFAULT 0"),
+        ("side_a_closed", "INTEGER NOT NULL DEFAULT 0"),
+        ("side_b_closed", "INTEGER NOT NULL DEFAULT 0"),
+        ("closed_at", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        ensure_column(conn, "disputes", col, def)?;
+    }
+    for (col, def) in [
+        ("refs_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("fact_ack_status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("fact_ack_note", "TEXT NOT NULL DEFAULT ''"),
+        ("fact_ack_by_user_id", "INTEGER"),
+    ] {
+        ensure_column(conn, "dispute_arguments", col, def)?;
+    }
     Ok(())
 }
 

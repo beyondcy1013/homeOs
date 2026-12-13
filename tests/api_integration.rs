@@ -1063,3 +1063,324 @@ async fn test_user_gender_and_avatar_profiles() {
     let (_, verify) = send_json(&app, "GET", "/api/history/verify", Some(&token_a), None).await;
     assert_eq!(verify["valid"], true);
 }
+
+
+#[tokio::test]
+async fn test_dispute_blind_mode_refs_fact_ack_and_anti_old_grudge_closure() {
+    let (_dir, app) = test_app();
+
+    let (s, setup_a) = send_json(
+        &app,
+        "POST",
+        "/api/auth/setup",
+        None,
+        Some(json!({
+            "family_name": "冷静调解之家",
+            "username": "hubby",
+            "display_name": "先生",
+            "password": "password123"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let token_a = setup_a["token"].as_str().unwrap().to_string();
+    let invite_code = setup_a["invite_code"].as_str().unwrap().to_string();
+
+    let (s, join_b) = send_json(
+        &app,
+        "POST",
+        "/api/auth/join",
+        None,
+        Some(json!({
+            "invite_code": invite_code,
+            "username": "wifey",
+            "display_name": "太太",
+            "party_side": "side_b",
+            "password": "password456"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let token_b = join_b["token"].as_str().unwrap().to_string();
+
+    // Create an account and transaction to cite as in-app evidence
+    let (s, acc) = send_json(
+        &app,
+        "POST",
+        "/api/finance/accounts",
+        Some(&token_a),
+        Some(json!({
+            "name": "家庭公共卡",
+            "account_type": "bank",
+            "currency": "CNY",
+            "balance_cents": 500000,
+            "owner_label": "家庭共有"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let acc_id = acc["id"].as_i64().unwrap();
+
+    let (s, tx) = send_json(
+        &app,
+        "POST",
+        "/api/finance/transactions",
+        Some(&token_a),
+        Some(json!({
+            "account_id": acc_id,
+            "tx_type": "expense",
+            "category": "家电数码",
+            "amount_cents": 280000,
+            "occurred_on": "2026-12-10",
+            "merchant": "某东商城",
+            "note": "未提前沟通的大额支出"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let tx_id = tx["id"].as_i64().unwrap();
+
+    // Create blind-mode dispute
+    let (s, disp) = send_json(
+        &app,
+        "POST",
+        "/api/disputes",
+        Some(&token_a),
+        Some(json!({
+            "title": "大额非刚需支出沟通边界",
+            "category": "财务规则",
+            "side_a_label": "先生",
+            "side_b_label": "太太",
+            "blind_mode": true,
+            "summary": "讨论超过1000元支出的事前同步机制",
+            "boundary_rules": "单笔超过1000元非刚需支出需提前沟通"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let dispute_id = disp["id"].as_i64().unwrap();
+
+    // Fetch ref candidates
+    let (s, cands) = send_json(
+        &app,
+        "GET",
+        &format!("/api/disputes/ref-candidates?dispute_id={dispute_id}"),
+        Some(&token_a),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!cands["transactions"].as_array().unwrap().is_empty());
+    let tx_ref = cands["transactions"][0].clone();
+    assert_eq!(tx_ref["ref_id"], tx_id);
+
+    // Side A submits argument with ref
+    let (s, arg_a_res) = send_json(
+        &app,
+        "POST",
+        &format!("/api/disputes/{dispute_id}/arguments"),
+        Some(&token_a),
+        Some(json!({
+            "arg_type": "fact",
+            "title": "该笔2800元支出未提前同步",
+            "content": "【客观事实】12月10日发生2800元支出，事前未沟通。",
+            "weight_claim": 5,
+            "refs": [tx_ref]
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let arg_a_id = arg_a_res["id"].as_i64().unwrap();
+
+    // Side B cannot see Side A's argument while blind_mode is locked
+    let (s, b_view) = send_json(
+        &app,
+        "GET",
+        &format!("/api/disputes/{dispute_id}"),
+        Some(&token_b),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b_view["dispute"]["blind_unlocked"], false);
+    assert_eq!(b_view["dispute"]["hidden_opponent_count"], 1);
+    assert_eq!(b_view["arguments"].as_array().unwrap().len(), 1);
+    assert_eq!(b_view["arguments"][0]["arg_type"], "masked");
+    assert_eq!(b_view["arguments"][0]["content"], "");
+
+    // Side B submits own argument
+    let (s, arg_b_res) = send_json(
+        &app,
+        "POST",
+        &format!("/api/disputes/{dispute_id}/arguments"),
+        Some(&token_b),
+        Some(json!({
+            "arg_type": "emotion_need",
+            "title": "当时赶上双十二限时满减",
+            "content": "【感受与底线】并非刻意隐瞒，只是担心错过优惠。",
+            "weight_claim": 3
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let arg_b_id = arg_b_res["id"].as_i64().unwrap();
+
+    // Cannot adjudicate before both sides mark ready
+    let (s, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/disputes/{dispute_id}/adjudicate"),
+        Some(&token_a),
+        Some(json!({ "engine": "rules" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Both sides click ready -> unlocks blind mode
+    let (s, r_a) = send_json(
+        &app,
+        "POST",
+        &format!("/api/disputes/{dispute_id}/ready"),
+        Some(&token_a),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r_a["blind_unlocked"], false);
+
+    let (s, r_b) = send_json(
+        &app,
+        "POST",
+        &format!("/api/disputes/{dispute_id}/ready"),
+        Some(&token_b),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r_b["blind_unlocked"], true);
+
+    // Now both arguments and refs are visible
+    let (s, unlocked_view) = send_json(
+        &app,
+        "GET",
+        &format!("/api/disputes/{dispute_id}"),
+        Some(&token_b),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(unlocked_view["arguments"].as_array().unwrap().len(), 2);
+    assert_eq!(unlocked_view["arguments"][0]["refs"].as_array().unwrap().len(), 1);
+
+    // Fact ack validation: self-ack -> 403, disputed without note -> 400, opponent agreed -> 200
+    let (s, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/disputes/{dispute_id}/arguments/{arg_b_id}/ack"),
+        Some(&token_b),
+        Some(json!({ "status": "agreed", "note": "" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (s, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/disputes/{dispute_id}/arguments/{arg_a_id}/ack"),
+        Some(&token_b),
+        Some(json!({ "status": "disputed", "note": "" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let (s, ack_ok) = send_json(
+        &app,
+        "POST",
+        &format!("/api/disputes/{dispute_id}/arguments/{arg_a_id}/ack"),
+        Some(&token_b),
+        Some(json!({ "status": "agreed", "note": "确实未提前说" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(ack_ok["fact_ack_status"], "agreed");
+
+    // Now adjudicate succeeds
+    let (s, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/disputes/{dispute_id}/adjudicate"),
+        Some(&token_a),
+        Some(json!({ "engine": "rules" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Both sides sign closure & create If-Then family contract
+    let close_body = json!({
+        "contract_title": "1000元大额消费事前同步契约",
+        "if_trigger": "单笔家庭非刚需支出超过 1000 元时",
+        "then_rule": "提前发消息说明用途并经对方确认后下单"
+    });
+    let (s, c1) = send_json(
+        &app,
+        "POST",
+        &format!("/api/disputes/{dispute_id}/close"),
+        Some(&token_a),
+        Some(close_body.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(c1["is_sealed"], false);
+
+    let (s, c2) = send_json(
+        &app,
+        "POST",
+        &format!("/api/disputes/{dispute_id}/close"),
+        Some(&token_b),
+        Some(close_body),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(c2["is_sealed"], true);
+
+    // Contract appears in /api/contracts
+    let (s, contracts) = send_json(&app, "GET", "/api/contracts", Some(&token_a), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(contracts["items"].as_array().unwrap().len(), 1);
+    assert_eq!(contracts["items"][0]["status"], "active");
+
+    // Sealed dispute rejects new/edited arguments with 409 Conflict (anti-old-grudge)
+    let (s, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/disputes/{dispute_id}/arguments"),
+        Some(&token_a),
+        Some(json!({
+            "arg_type": "fact",
+            "title": "再翻旧账",
+            "content": "试图补充旧账",
+            "weight_claim": 3
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    let (s, _) = send_json(
+        &app,
+        "PUT",
+        &format!("/api/disputes/{dispute_id}/arguments/{arg_a_id}"),
+        Some(&token_a),
+        Some(json!({
+            "arg_type": "fact",
+            "title": "篡改已封存论点",
+            "content": "试图修改",
+            "weight_claim": 3
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    // Immutable history hash chain remains valid
+    let (_, verify) = send_json(&app, "GET", "/api/history/verify", Some(&token_a), None).await;
+    assert_eq!(verify["valid"], true);
+}

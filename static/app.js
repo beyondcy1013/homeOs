@@ -485,12 +485,33 @@
   };
 
   async function renderDisputesTab() {
-    const [res, llmRes] = await Promise.all([
+    const [res, llmRes, contractRes] = await Promise.all([
       api("/api/disputes"),
       api("/api/llm/profiles").catch(() => ({ items: [] })),
+      api("/api/contracts").catch(() => ({ items: [] })),
     ]);
     state.llmProfiles = llmRes.items || [];
     state.disputes = res.items || [];
+    const contracts = contractRes.items || [];
+    if ($("contracts-list")) {
+      $("contracts-list").innerHTML = contracts.length
+        ? contracts.map((c) => `<div class="card">
+            <div class="card-header">
+              <div>
+                <strong>${esc(c.title)}</strong>
+                <div class="muted" style="font-size:12px;">分类：${esc(c.category)} · ${c.status === "active" ? "生效中" : "已归档"}</div>
+              </div>
+              <span class="badge ${c.status === "active" ? "ok" : ""}">${c.status === "active" ? "已立契约" : "已归档"}</span>
+            </div>
+            <div style="font-size:13px;margin:6px 0;"><strong>如果 (触发条件)：</strong>${esc(c.if_trigger)}</div>
+            <div style="font-size:13px;margin:6px 0;"><strong>那么 (执行规则)：</strong>${esc(c.then_rule)}</div>
+            <div class="muted" style="font-size:11px;display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
+              <span>双方已签署：${c.agreed_by_a ? "甲✓" : "甲待"} / ${c.agreed_by_b ? "乙✓" : "乙待"} · ${esc((c.created_at || "").slice(0, 10))}</span>
+              ${c.status === "active" ? `<button class="btn btn-ghost btn-sm" onclick="window.__homeos.archiveContract(${c.id})" type="button">归档废止</button>` : ""}
+            </div>
+          </div>`).join("")
+        : `<div class="card muted">暂无家庭契约。争议结案并双方签字翻篇后，会自动沉淀为「If-Then 家庭契约」。</div>`;
+    }
     if (!state.disputes.length) {
       state.activeDisputeId = null;
       $("dispute-list").innerHTML = `<div class="card muted">暂无争议事项，点击右上角发起。</div>`;
@@ -505,12 +526,13 @@
       .map((d) => {
         const [stTxt, stCls] = statusMap[d.status] || [d.status, ""];
         const ratioTxt = d.latest_ruling ? `${d.latest_ruling.ratio_side_a}% : ${d.latest_ruling.ratio_side_b}%` : "未裁决";
+        const sealedTag = d.is_sealed ? `<span class="badge ok">🔒 已翻篇</span>` : (d.blind_mode && !d.blind_unlocked ? `<span class="badge warn">🙈 双盲中</span>` : "");
         return `<button class="dispute-item ${d.id === state.activeDisputeId ? "active" : ""}" onclick="window.__homeos.selectDispute(${d.id})" type="button">
           <div style="display:flex;justify-content:space-between;gap:6px;margin-bottom:4px;">
             <strong>${esc(d.title)}</strong>
             <span class="badge ${stCls}">${stTxt}</span>
           </div>
-          <div class="muted" style="font-size:12px;">${esc(d.category)} · ${esc(d.side_a_label)}(${d.side_a_count}) vs ${esc(d.side_b_label)}(${d.side_b_count})</div>
+          <div class="muted" style="font-size:12px;">${esc(d.category)} · ${esc(d.side_a_label)}(${d.side_a_count}) vs ${esc(d.side_b_label)}(${d.side_b_count}) ${sealedTag}</div>
           <div class="muted" style="font-size:11px;margin-top:3px;">裁决比：${ratioTxt} · 反思：${d.reflections_count} 条</div>
         </button>`;
       })
@@ -526,10 +548,58 @@
     const args = res.arguments || [];
     const rulings = res.rulings || [];
     const reflections = res.reflections || [];
+    const matchingContracts = res.matching_contracts || [];
     if (state.activeRulingIdx >= rulings.length) state.activeRulingIdx = 0;
 
     const sideAArgs = args.filter((a) => a.party_side === "side_a");
     const sideBArgs = args.filter((a) => a.party_side === "side_b");
+
+    const stepStates = [
+      { label: "1. 定焦议题", cls: "done" },
+      { label: "2. 双盲各自陈述", cls: !d.blind_mode || d.blind_unlocked ? "done" : "active" },
+      { label: "3. 事实对齐", cls: d.is_sealed || rulings.length ? "done" : (d.blind_unlocked && args.length ? "active" : "") },
+      { label: "4. AI 边界裁决", cls: d.is_sealed ? "done" : (rulings.length ? "active" : "") },
+      { label: "5. 签字翻篇立契约", cls: d.is_sealed ? "done" : (rulings.length ? "active" : "") },
+    ];
+    const wizardHtml = `<div class="wizard-steps">${stepStates.map((s) => `<div class="wizard-step ${s.cls}">${s.label}</div>`).join("")}</div>`;
+
+    const contractHintHtml = matchingContracts.length
+      ? `<div class="notice" style="font-size:12px;margin-bottom:10px;">
+          <strong>📜 本类目已有生效家庭契约（避免重复争吵）：</strong>
+          ${matchingContracts.map((c) => `<div style="margin-top:4px;">• <strong>${esc(c.title)}</strong>：若 ${esc(c.if_trigger)} → 则 ${esc(c.then_rule)}</div>`).join("")}
+        </div>`
+      : "";
+
+    const agreedArgs = args.filter((a) => a.fact_ack_status === "agreed");
+    const disputedOrPending = args.filter((a) => a.fact_ack_status !== "agreed");
+    const consensusHtml = d.blind_unlocked
+      ? `<div class="consensus-strip">
+          <div class="consensus-box">
+            <strong style="color:var(--ok,#16a34a);">✓ 已对齐事实 (${agreedArgs.length})</strong>
+            <div class="muted" style="margin-top:4px;">${agreedArgs.length ? agreedArgs.map((a) => esc(a.title)).join(" · ") : "尚无双方确认一致的事实，请先对对方陈述做「认可/异议」对齐。"}</div>
+          </div>
+          <div class="consensus-box">
+            <strong style="color:var(--gold,#d97706);">⚡ 待核查 / 争议焦点 (${disputedOrPending.length})</strong>
+            <div class="muted" style="margin-top:4px;">${disputedOrPending.length ? disputedOrPending.map((a) => `${esc(a.title)}${a.fact_ack_status === "disputed" ? "(有异议)" : ""}`).join(" · ") : "全部事实陈述已对齐"}</div>
+          </div>
+        </div>`
+      : "";
+
+    const blindBannerHtml = d.blind_mode && !d.blind_unlocked
+      ? `<div class="notice" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div>
+            <strong>🙈 双盲冷静陈述中</strong>：对方已写 ${d.hidden_opponent_count || 0} 条道理（暂隐藏内容，避免实时顶嘴）。
+            状态：${esc(d.side_a_label)} ${d.side_a_ready ? "已亮牌✓" : "整理中"} · ${esc(d.side_b_label)} ${d.side_b_ready ? "已亮牌✓" : "整理中"}
+          </div>
+          <button class="btn btn-primary btn-sm" onclick="window.__homeos.markDisputeReady()" type="button">整理完毕 · 亮牌对齐</button>
+        </div>`
+      : "";
+
+    const ackBadge = (a) => {
+      if (a.fact_ack_status === "agreed") return `<span class="badge ok">✓ 对方认可事实</span>`;
+      if (a.fact_ack_status === "disputed") return `<span class="badge danger" title="${esc(a.fact_ack_note || "")}">✗ 对方有异议：${esc(a.fact_ack_note || "")}</span>`;
+      return `<span class="badge">待对方核验</span>`;
+    };
 
     const renderArgList = (list) =>
       list.length
@@ -538,28 +608,41 @@
               (a) => {
                 const mem = memberByIdOrName(a.author_user_id, a.author_name);
                 const avHtml = renderAvatarHtml(mem?.avatar, a.author_name, mem?.gender || (a.party_side === "side_b" ? "female" : "male"), "avatar-xs");
+                const refsHtml = (a.refs && a.refs.length)
+                  ? `<div class="ref-chip-list">${a.refs.map((r, idx) => `<button type="button" class="ref-chip" onclick="window.__homeos.previewRefChip(${a.id}, ${idx})">📎 ${esc(r.label)}</button>`).join("")}</div>`
+                  : "";
+                const ackBtns = !d.is_sealed && a.can_ack
+                  ? `<div class="btn-group">
+                      <button class="btn btn-ghost btn-sm" onclick="window.__homeos.ackArgFact(${a.id}, 'agreed')" type="button">✓ 认可事实</button>
+                      <button class="btn btn-ghost btn-sm" onclick="window.__homeos.ackArgFact(${a.id}, 'disputed')" type="button">✗ 有异议</button>
+                    </div>`
+                  : "";
                 return `<div class="arg-card">
-                <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;">
+                <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;flex-wrap:wrap;">
                   <strong>${esc(a.title)}</strong>
-                  <span class="badge">${esc(ARG_TYPE_LABEL[a.arg_type] || a.arg_type)} · 权重${a.weight_claim}</span>
+                  <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
+                    ${ackBadge(a)}
+                    <span class="badge">${esc(ARG_TYPE_LABEL[a.arg_type] || a.arg_type)} · 权重${a.weight_claim}</span>
+                  </div>
                 </div>
-                <div style="font-size:13px;margin:6px 0;">${esc(a.content)}</div>
-                <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;" class="muted">
+                <div style="font-size:13px;margin:6px 0;white-space:pre-wrap;">${esc(a.content)}</div>
+                ${refsHtml}
+                <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;gap:6px;flex-wrap:wrap;" class="muted">
                   <span style="display:inline-flex;align-items:center;gap:5px;">${avHtml}提出人：${esc(a.author_name)}</span>
                   ${
-                    a.can_edit
+                    !d.is_sealed && a.can_edit
                       ? `<div class="btn-group">
                           <button class="btn btn-ghost btn-sm" onclick="window.__homeos.editArg(${a.id})" type="button">编辑</button>
                           <button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteArg(${a.id})" type="button">删除</button>
                         </div>`
-                      : `<span>（对方陈述只读）</span>`
+                      : (ackBtns || `<span>${d.is_sealed ? "（已翻篇封存）" : "（对方陈述只读）"}</span>`)
                   }
                 </div>
               </div>`;
               }
             )
             .join("")
-        : `<div class="muted" style="font-size:13px;">暂未提交道理</div>`;
+        : `<div class="muted" style="font-size:13px;">${d.blind_mode && !d.blind_unlocked ? "双盲亮牌前仅显示己方陈述" : "暂未提交道理"}</div>`;
 
     const currentRuling = rulings[state.activeRulingIdx] || null;
     const rulingHtml = currentRuling
@@ -589,15 +672,44 @@
           .join("")
       : `<div class="muted">尚无事后进展或复盘记录，执行后请及时补充，便于复盘家庭规则是否有效。</div>`;
 
+    const closureCardHtml = d.is_sealed
+      ? `<div class="card">
+          <div class="card-header">
+            <h3>🔒 争议已翻篇封存</h3>
+            <span class="sealed-stamp">已结案 · 不可再翻旧账</span>
+          </div>
+          <div style="font-size:13px;" class="muted">双方已签字确认结案（封存时间：${esc((d.closed_at || "").slice(0, 19).replace("T", " "))}）。原论点已锁定不可篡改，已沉淀至「已生效家庭契约墙」。</div>
+        </div>`
+      : `<div class="card">
+          <div class="card-header">
+            <h3>签字翻篇与「If-Then」家庭契约</h3>
+            <span class="badge">${esc(d.side_a_label)} ${d.side_a_closed ? "已签✓" : "待签"} · ${esc(d.side_b_label)} ${d.side_b_closed ? "已签✓" : "待签"}</span>
+          </div>
+          <div class="muted" style="font-size:12px;margin-bottom:8px;">双方签字后，本争议将永久封存（禁止继续追加/翻旧账），并把共识规则写入家庭契约墙：</div>
+          <div class="field-row"><label>契约标题</label><input id="close-contract-title" value="${esc(d.title)}约定" /></div>
+          <div class="field-row"><label>如果 (触发)</label><input id="close-if-trigger" placeholder="如：单笔家庭非刚需支出超过 1000 元时" /></div>
+          <div class="field-row"><label>那么 (执行)</label><input id="close-then-rule" placeholder="如：需提前在 HomeOS 同步说明并经另一方确认后再付款" /></div>
+          <div style="display:flex;justify-content:flex-end;margin-top:8px;">
+            <button class="btn btn-primary btn-sm" onclick="window.__homeos.signDisputeClose()" type="button">同意结案并翻篇签字</button>
+          </div>
+        </div>`;
+
     $("dispute-detail-pane").innerHTML = `
+      ${wizardHtml}
+      ${contractHintHtml}
+      ${blindBannerHtml}
+      ${consensusHtml}
       <div class="card">
         <div class="card-header">
           <div>
-            <h3 style="margin:0;">${esc(d.title)}</h3>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <h3 style="margin:0;">${esc(d.title)}</h3>
+              ${d.is_sealed ? `<span class="sealed-stamp">🔒 已翻篇</span>` : ""}
+            </div>
             <div class="muted" style="font-size:12px;margin-top:3px;">分类：${esc(d.category)} · 当前登录身份：${esc(state.user.display_name)} (${esc(SIDE_LABEL[state.user.party_side] || state.user.party_side)})</div>
           </div>
           <div class="btn-group">
-            <button class="btn btn-secondary btn-sm" onclick="window.__homeos.editDispute()" type="button">编辑边界/状态</button>
+            ${!d.is_sealed ? `<button class="btn btn-secondary btn-sm" onclick="window.__homeos.editDispute()" type="button">编辑边界/状态</button>` : ""}
             <button class="btn btn-danger btn-sm" onclick="window.__homeos.deleteDispute(${d.id})" type="button">删除</button>
           </div>
         </div>
@@ -608,7 +720,7 @@
       <div class="card">
         <div class="card-header">
           <h3>双方道理与证据陈列（各账号仅可编辑本人陈述）</h3>
-          <button class="btn btn-primary btn-sm" onclick="window.__homeos.openArgModal(null)" type="button">+ 添加我的道理</button>
+          ${!d.is_sealed ? `<button class="btn btn-primary btn-sm" onclick="window.__homeos.openArgModal(null)" type="button">+ 添加我的道理</button>` : ""}
         </div>
         <div class="two-col-grid" style="margin-bottom:0;">
           <div>
@@ -636,6 +748,8 @@
         </div>
         ${rulingHtml}
       </div>
+
+      ${closureCardHtml}
 
       <div class="card">
         <div class="card-header">
@@ -1312,6 +1426,7 @@
        <div class="field-row"><label>状态</label><select id="m-dp-status">${[["open","待裁决"],["ruled","已裁决跟踪"],["resolved","已解决"],["archived","已归档"]].map(([k,v]) => `<option value="${k}" ${existing?.status === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
        <div class="field-row"><label>甲方称呼</label><input id="m-dp-sa" required value="${esc(existing?.side_a_label || "甲方")}" /></div>
        <div class="field-row"><label>乙方称呼</label><input id="m-dp-sb" required value="${esc(existing?.side_b_label || "乙方")}" /></div>
+       <div class="field-row"><label>双盲冷静期</label><label style="display:flex;align-items:center;gap:6px;font-weight:normal;"><input id="m-dp-blind" type="checkbox" ${existing ? (existing.blind_mode ? "checked" : "") : "checked"} /> 开启双盲陈述（各自写完点击亮牌前互不可见）</label></div>
        <div class="field-row"><label>争议背景</label><textarea id="m-dp-sum" rows="3" placeholder="客观交代发生了什么">${esc(existing?.summary || "")}</textarea></div>
        <div class="field-row"><label>预设边界规则</label><textarea id="m-dp-rules" rows="3" placeholder="双方此前达成的约定、金额红线、禁止事项等">${esc(existing?.boundary_rules || "")}</textarea></div>`,
       async () => {
@@ -1321,6 +1436,7 @@
           status: $("m-dp-status").value,
           side_a_label: $("m-dp-sa").value.trim(),
           side_b_label: $("m-dp-sb").value.trim(),
+          blind_mode: $("m-dp-blind").checked,
           summary: $("m-dp-sum").value.trim(),
           boundary_rules: $("m-dp-rules").value.trim(),
         };
@@ -1337,23 +1453,39 @@
   }
 
   function openArgModal(existing = null) {
+    if (state.activeDisputeDetail?.dispute?.is_sealed) {
+      showToast("该争议已签字翻篇封存，禁止继续追加或修改旧论点", true);
+      return;
+    }
     const canChooseSide = state.user.party_side === "member" && !existing;
     const fixedSideTxt = SIDE_LABEL[state.user.party_side] || state.user.party_side;
+    const existingRefs = existing?.refs || [];
+    let refCandidates = [];
     openModal(existing ? "修改我的道理" : "提交我的道理与证据",
       `${canChooseSide
         ? `<div class="field-row"><label>所属方</label><select id="m-arg-side"><option value="side_a">甲方</option><option value="side_b">乙方</option></select></div>`
         : `<div class="notice" style="font-size:12px;">当前账号 <strong>${esc(state.user.display_name)}</strong> 自动归属为【${esc(fixedSideTxt)}】，不可代对方发言。</div>`}
        <div class="field-row"><label>道理类型</label><select id="m-arg-type">${Object.entries(ARG_TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${existing?.arg_type === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
        <div class="field-row"><label>论点标题</label><input id="m-arg-title" required value="${esc(existing?.title || "")}" placeholder="一句话概括核心依据" /></div>
+       <div class="field-row"><label>表达模板</label><div class="template-bar">
+         <button type="button" class="btn btn-ghost btn-sm" id="tpl-fact-btn">+ 客观事实</button>
+         <button type="button" class="btn btn-ghost btn-sm" id="tpl-feel-btn">+ 感受与底线</button>
+         <button type="button" class="btn btn-ghost btn-sm" id="tpl-rule-btn">+ 期望规则</button>
+       </div></div>
        <div class="field-row"><label>具体依据</label><textarea id="m-arg-content" rows="4" required placeholder="尽量提供时间、金额、事前约定或客观后果">${esc(existing?.content || "")}</textarea></div>
+       <div class="field-row"><label>引用站内证据</label><div id="m-arg-refs-box" class="ref-picker-box"><span class="muted" style="font-size:12px;">正在加载可引用账单/项目/契约...</span></div></div>
        <div class="field-row"><label>自评重要度</label><input id="m-arg-weight" type="number" min="1" max="5" value="${existing?.weight_claim ?? 4}" /></div>`,
       async () => {
+        const checkedRefs = Array.from(document.querySelectorAll("#m-arg-refs-box input[type=checkbox]:checked"))
+          .map((cb) => refCandidates[Number(cb.dataset.idx)])
+          .filter(Boolean);
         const p = {
           party_side: canChooseSide ? $("m-arg-side").value : null,
           arg_type: $("m-arg-type").value,
           title: $("m-arg-title").value.trim(),
           content: $("m-arg-content").value.trim(),
           weight_claim: Number($("m-arg-weight").value || 3),
+          refs: checkedRefs,
         };
         if (existing) {
           await api(`/api/disputes/${state.activeDisputeId}/arguments/${existing.id}`, { method: "PUT", body: JSON.stringify(p) });
@@ -1364,6 +1496,35 @@
         }
         await renderDisputesTab();
       });
+    const appendTpl = (txt) => {
+      const el = $("m-arg-content");
+      if (!el) return;
+      el.value = el.value.trim() ? `${el.value.trim()}\n${txt}` : txt;
+      el.focus();
+    };
+    if ($("tpl-fact-btn")) $("tpl-fact-btn").onclick = () => appendTpl("【客观事实】时间/金额/原委：");
+    if ($("tpl-feel-btn")) $("tpl-feel-btn").onclick = () => appendTpl("【感受与底线】当这件事发生时我的感受与不可退让的底线：");
+    if ($("tpl-rule-btn")) $("tpl-rule-btn").onclick = () => appendTpl("【期望规则】我希望今后遇到同类情况时双方按此执行：");
+    api(`/api/disputes/ref-candidates?dispute_id=${state.activeDisputeId}`).then((cand) => {
+      refCandidates = [
+        ...(cand.transactions || []),
+        ...(cand.projects || []),
+        ...(cand.contracts || []),
+        ...(cand.arguments || []),
+      ];
+      const box = $("m-arg-refs-box");
+      if (!box) return;
+      if (!refCandidates.length) {
+        box.innerHTML = `<span class="muted" style="font-size:12px;">暂无可引用的站内流水、项目或契约</span>`;
+        return;
+      }
+      box.innerHTML = refCandidates.map((r, idx) => {
+        const isChecked = existingRefs.some((er) => er.kind === r.kind && Number(er.ref_id) === Number(r.ref_id));
+        return `<label class="ref-picker-item"><input type="checkbox" data-idx="${idx}" ${isChecked ? "checked" : ""} /><span>${esc(r.label)}</span></label>`;
+      }).join("");
+    }).catch(() => {
+      if ($("m-arg-refs-box")) $("m-arg-refs-box").innerHTML = `<span class="muted" style="font-size:12px;">加载引用候选失败</span>`;
+    });
   }
 
   function openReflectionModal() {
@@ -1471,6 +1632,56 @@
     deleteArg: async (argId) => { if (confirm("确认删除该条道理？")) try { await api(`/api/disputes/${state.activeDisputeId}/arguments/${argId}`, { method: "DELETE" }); await renderDisputesTab(); } catch (e) { showToast(e.message, true); } },
     openReflectionModal,
     deleteReflection: async (refId) => { if (confirm("确认删除该反思记录？")) try { await api(`/api/disputes/${state.activeDisputeId}/reflections/${refId}`, { method: "DELETE" }); await loadDisputeDetail(state.activeDisputeId); } catch (e) { showToast(e.message, true); } },
+    markDisputeReady: async () => {
+      try {
+        const r = await api(`/api/disputes/${state.activeDisputeId}/ready`, { method: "POST" });
+        showToast(r.blind_unlocked ? "双方均已亮牌，已解锁全部陈述！" : "已标记整理完毕，等待另一方亮牌");
+        await renderDisputesTab();
+      } catch (e) { showToast(e.message, true); }
+    },
+    ackArgFact: async (argId, status) => {
+      let note = "";
+      if (status === "disputed") {
+        note = prompt("请简述你对该事实陈述的异议原因（必填）：") || "";
+        if (!note.trim()) { showToast("填写异议说明后方可提交", true); return; }
+      }
+      try {
+        await api(`/api/disputes/${state.activeDisputeId}/arguments/${argId}/ack`, {
+          method: "POST",
+          body: JSON.stringify({ status, note: note.trim() }),
+        });
+        showToast(status === "agreed" ? "已认可该事实陈述" : "已记录事实异议");
+        await loadDisputeDetail(state.activeDisputeId);
+      } catch (e) { showToast(e.message, true); }
+    },
+    signDisputeClose: async () => {
+      const contract_title = ($("close-contract-title")?.value || "").trim();
+      const if_trigger = ($("close-if-trigger")?.value || "").trim();
+      const then_rule = ($("close-then-rule")?.value || "").trim();
+      if (!if_trigger || !then_rule) { showToast("请填写完整的「如果(触发) → 那么(执行)」契约条款", true); return; }
+      try {
+        const r = await api(`/api/disputes/${state.activeDisputeId}/close`, {
+          method: "POST",
+          body: JSON.stringify({ contract_title, if_trigger, then_rule }),
+        });
+        showToast(r.is_sealed ? "双方已签字结案，争议已翻篇封存并写入家庭契约！" : "己方已签字，等待另一方签字后即可翻篇封存");
+        await renderDisputesTab();
+      } catch (e) { showToast(e.message, true); }
+    },
+    previewRefChip: (argId, refIdx) => {
+      const arg = (state.activeDisputeDetail?.arguments || []).find((a) => a.id === argId);
+      const refItem = arg?.refs?.[refIdx];
+      if (!refItem) return;
+      openModal("站内证据引用快照", `<div class="notice"><strong>${esc(refItem.label)}</strong></div><div style="font-size:13px;margin-top:8px;white-space:pre-wrap;">${esc(refItem.snapshot || "无附加快照")}</div>`, async () => {});
+    },
+    archiveContract: async (cid) => {
+      if (!confirm("确认归档/废止此家庭契约？")) return;
+      try {
+        await api(`/api/contracts/${cid}/archive`, { method: "PUT" });
+        showToast("家庭契约已归档");
+        await renderDisputesTab();
+      } catch (e) { showToast(e.message, true); }
+    },
     selectRulingRound: (idx) => { state.activeRulingIdx = idx; loadDisputeDetail(state.activeDisputeId); },
     runAdjudicate: async () => {
       try {
@@ -1672,7 +1883,7 @@
 
     document.querySelectorAll("#main-nav .nav-item").forEach((b) => (b.onclick = () => switchTab(b.dataset.tab).catch((e) => showToast(e.message, true))));
     document.querySelectorAll("[data-goto]").forEach((b) => (b.onclick = () => switchTab(b.dataset.goto).catch((e) => showToast(e.message, true))));
-    ["finance", "invest", "decisions"].forEach((g) => {
+    ["finance", "invest", "disputes", "decisions"].forEach((g) => {
       $(`${g}-subtabs`).querySelectorAll(".subtab").forEach((b) => (b.onclick = () => switchSubtab(g, b.dataset.subtab)));
     });
 
